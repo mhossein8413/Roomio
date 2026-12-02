@@ -164,7 +164,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 REST_FRAMEWORK = {
     # Authentication
     "DEFAULT_AUTHENTICATION_CLASSES": [
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+    "accounts.authentication.RawSQLJWTAuthentication",
     ],
 
     # Permissions
@@ -181,6 +181,9 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
 
     "AUTH_HEADER_TYPES": ("Bearer",),
+
+    "USER_ID_FIELD": "id",
+    "USER_ID_CLAIM": "user_id",
 }
 
 # CORS Configuration
@@ -190,6 +193,8 @@ CORS_ALLOWED_ORIGINS = config(
     default="http://localhost:3000,http://127.0.0.1:3000",
     cast=Csv()
 )
+
+NATIONAL_ID_HMAC_KEY = config("NATIONAL_ID_HMAC_KEY")
 
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / 'static'
