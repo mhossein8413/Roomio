@@ -162,17 +162,14 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # Django REST Framework Configuration
 
 REST_FRAMEWORK = {
-    # Authentication
     "DEFAULT_AUTHENTICATION_CLASSES": [
-    "accounts.authentication.RawSQLJWTAuthentication",
+        "accounts.authentication.RawSQLJWTAuthentication",
     ],
 
-    # Permissions
     "DEFAULT_PERMISSION_CLASSES": [
-        "rest_framework.permissions.IsAuthenticated",
+        "accounts.permissions.PasswordChangeRequiredPermission",
     ],
 
-    # API Documentation
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
 

@@ -2,31 +2,30 @@ import logging
 
 from django.db import DatabaseError
 
-from rest_framework.views import APIView
-from rest_framework.permissions import AllowAny
-from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.exceptions import (
     AuthenticationFailed,
     ParseError,
     UnsupportedMediaType,
     ValidationError,
-    
 )
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
-from .serializers import LoginSerializer , RefreshTokenSerializer, ChangePasswordSerializer
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from accounts.authentication import RawSQLJWTAuthentication
+from accounts.permissions import PasswordChangeRequiredPermission
 from accounts.services import authenticate_user, change_user_password
 from accounts.tokens import create_jwt_tokens
 
-from rest_framework.exceptions import AuthenticationFailed, ValidationError
-from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework_simplejwt.exceptions import TokenError, InvalidToken
-
-from accounts.authentication import RawSQLJWTAuthentication
-
-from rest_framework.permissions import IsAuthenticated
-
-from django.db import DatabaseError
+from .serializers import (
+    LoginSerializer,
+    RefreshTokenSerializer,
+    ChangePasswordSerializer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -139,9 +138,13 @@ class RefreshView(APIView):
                 serializer.validated_data["refresh"]
             )
 
-            user = RawSQLJWTAuthentication().get_user(
-                refresh_token
-            )
+            user = RawSQLJWTAuthentication().get_user(refresh_token)
+
+            if user.must_change_password:
+                raise AuthenticationFailed(
+                    "ابتدا باید رمز عبور اولیه خود را تغییر دهید.",
+                    code="password_change_required",
+                )
 
             access_token = refresh_token.access_token
 
@@ -205,7 +208,7 @@ class MeView(APIView):
     Return information about the authenticated user.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [PasswordChangeRequiredPermission]
 
     def get(self, request):
 
@@ -234,7 +237,9 @@ class ChangePasswordView(APIView):
     Change password for any authenticated user.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [PasswordChangeRequiredPermission]
+
+    allow_password_change_only = True
 
     def post(self, request):
 

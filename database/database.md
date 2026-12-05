@@ -53,6 +53,53 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email
 ON users (LOWER(TRIM(email)));
 
+
+BEGIN;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM public.student_registry
+        WHERE user_id IS NULL
+    ) THEN
+        RAISE EXCEPTION
+        'Some student registry records have no linked user.';
+    END IF;
+END;
+$$;
+
+
+ALTER TABLE public.student_registry
+    DROP CONSTRAINT IF EXISTS chk_student_registry_claim;
+
+
+ALTER TABLE public.student_registry
+    ALTER COLUMN user_id SET NOT NULL;
+
+
+ALTER TABLE public.student_registry
+    ADD CONSTRAINT chk_student_registry_claim
+    CHECK (
+        user_id IS NOT NULL
+        AND (
+            (
+                verification_status = 'PENDING'
+                AND claimed_at IS NULL
+            )
+            OR
+            (
+                verification_status = 'VERIFIED'
+                AND claimed_at IS NOT NULL
+            )
+            OR
+            verification_status = 'REVOKED'
+        )
+    );
+
+
+COMMIT;
+
 -- ============================================
 -- Roomio Database
 -- File: 02_create_organizations.sql
@@ -118,6 +165,64 @@ CREATE TABLE IF NOT EXISTS organizations (
             OR TRIM(contact_email) <> ''
         )
 );
+
+BEGIN;
+
+-- Remove the temporary test account
+DELETE FROM public.users
+WHERE email = 'login.test@roomio.local';
+
+
+-- Make sure no old user records remain
+-- The previously inspected record was only the temporary test account.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.users) THEN
+        RAISE EXCEPTION
+        'Users table contains other records. Review them before migration.';
+    END IF;
+END;
+$$;
+
+
+-- Add username, role and password-change flag
+ALTER TABLE public.users
+    ADD COLUMN IF NOT EXISTS username VARCHAR(80),
+    ADD COLUMN IF NOT EXISTS role VARCHAR(30),
+    ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN
+        NOT NULL DEFAULT FALSE;
+
+
+-- Username and role are required for every account
+ALTER TABLE public.users
+    ALTER COLUMN username SET NOT NULL,
+    ALTER COLUMN role SET NOT NULL;
+
+
+-- Username validation
+ALTER TABLE public.users
+    ADD CONSTRAINT chk_users_username
+    CHECK (TRIM(username) <> '');
+
+
+-- Role validation
+ALTER TABLE public.users
+    ADD CONSTRAINT chk_users_role
+    CHECK (
+        role IN (
+            'SUPER_ADMIN',
+            'ORGANIZATION_ADMIN',
+            'STUDENT'
+        )
+    );
+
+
+-- Globally unique usernames
+CREATE UNIQUE INDEX uq_users_username
+ON public.users (LOWER(TRIM(username)));
+
+
+COMMIT;
 
 -- ============================================
 -- Roomio Database
