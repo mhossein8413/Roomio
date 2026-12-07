@@ -995,7 +995,7 @@ def update_organization_admin_status(
                 WHERE
                     om.organization_id = %s
                     AND om.user_id = %s
-                    AND u.role = 'ORG_ADMIN'
+                    AND u.role = 'ORGANIZATION_ADMIN'
                 FOR UPDATE OF om
                 """,
                 [organization_id, admin_id],
