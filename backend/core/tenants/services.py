@@ -1060,3 +1060,84 @@ def update_organization_admin_status(
             )
 
             return updated_membership
+
+
+def get_organization_distribution():
+    """
+    Return organization distribution including all supported types,
+    even when a type has zero organizations.
+    """
+
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            WITH organization_types AS (
+                SELECT *
+                FROM (
+                    VALUES
+                        ('UNIVERSITY'),
+                        ('PRIVATE_OPERATOR'),
+                        ('INDIVIDUAL_OWNER')
+                ) AS types(organization_type)
+            ),
+            organization_counts AS (
+                SELECT
+                    organization_type,
+                    COUNT(*) AS total_count,
+                    COUNT(*) FILTER (
+                        WHERE is_active = TRUE
+                    ) AS active_count,
+                    COUNT(*) FILTER (
+                        WHERE is_active = FALSE
+                    ) AS inactive_count
+                FROM public.organizations
+                GROUP BY organization_type
+            )
+            SELECT
+                types.organization_type,
+                COALESCE(counts.total_count, 0),
+                COALESCE(counts.active_count, 0),
+                COALESCE(counts.inactive_count, 0)
+            FROM organization_types types
+            LEFT JOIN organization_counts counts
+                ON counts.organization_type = types.organization_type
+            ORDER BY types.organization_type;
+        """)
+
+        rows = cursor.fetchall()
+
+    distribution = []
+
+    total_organizations = 0
+    active_organizations = 0
+    inactive_organizations = 0
+
+    for row in rows:
+        organization_type = row[0]
+        total_count = int(row[1])
+        active_count = int(row[2])
+        inactive_count = int(row[3])
+
+        total_organizations += total_count
+        active_organizations += active_count
+        inactive_organizations += inactive_count
+
+        distribution.append({
+            "organization_type": organization_type,
+            "count": total_count,
+            "active_count": active_count,
+            "inactive_count": inactive_count,
+        })
+
+    for item in distribution:
+        item["percentage"] = (
+            round(item["count"] * 100 / total_organizations, 2)
+            if total_organizations > 0
+            else 0
+        )
+
+    return {
+        "total_organizations": total_organizations,
+        "active_organizations": active_organizations,
+        "inactive_organizations": inactive_organizations,
+        "distribution": distribution,
+    }

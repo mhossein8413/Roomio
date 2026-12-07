@@ -16,7 +16,8 @@ from tenants.services import (
     get_organization_detail,
     update_organization,
     update_organization_admin,
-    update_organization_admin_status
+    update_organization_admin_status ,
+    get_organization_distribution
 )
 
 from .serializers import OrganizationSerializer , OrganizationAdminCreateSerializer , OrganizationAdminUpdateSerializer , OrganizationPaginationSerializer
@@ -516,6 +517,44 @@ class OrganizationAdminStatusView(APIView):
                 ),
                 "code": "organization_admin_status_updated",
                 "membership": membership,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationDistributionView(APIView):
+    """
+    Return organization distribution statistics.
+    Only SUPER_ADMIN can access this endpoint.
+    """
+
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+
+        try:
+            result = get_organization_distribution()
+
+        except DatabaseError:
+            logger.exception(
+                "Database error while retrieving organization distribution."
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت آمار توزیع مجموعه‌ها.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "آمار توزیع مجموعه‌ها با موفقیت دریافت شد.",
+                "code": "organization_distribution_retrieved",
+                **result,
             },
             status=status.HTTP_200_OK,
         )

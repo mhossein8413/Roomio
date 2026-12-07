@@ -6,7 +6,8 @@ from .views import (
     OrganizationAdminDetailView,
     OrganizationDetailView,
     OrganizationStatusView,
-    OrganizationAdminStatusView
+    OrganizationAdminStatusView,
+    OrganizationDistributionView
 )
 
 urlpatterns = [
@@ -28,4 +29,8 @@ urlpatterns = [
     "organizations/<int:organization_id>/admins/<int:admin_id>/status/",
     OrganizationAdminStatusView.as_view(),
     name="organization-admin-status",),
+    path(
+    "dashboard/organization-distribution/",
+    OrganizationDistributionView.as_view(),
+    name="organization-distribution",),
 ]
