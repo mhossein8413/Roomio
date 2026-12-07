@@ -1141,3 +1141,99 @@ def get_organization_distribution():
         "inactive_organizations": inactive_organizations,
         "distribution": distribution,
     }
+
+
+def get_super_admin_activity_logs(*, page=1, page_size=20):
+    """
+    Retrieve recent SUPER_ADMIN activities with pagination.
+    Uses raw SQL without Django ORM.
+    """
+
+    # 1. Validate pagination parameters.
+    if page < 1:
+        raise ValueError("Page must be greater than zero.")
+
+    if not 1 <= page_size <= 100:
+        raise ValueError(
+            "Page size must be between 1 and 100."
+        )
+
+    # 2. Calculate offset.
+    offset = (page - 1) * page_size
+
+    with connection.cursor() as cursor:
+
+        # 3. Count total SUPER_ADMIN activities.
+        cursor.execute(
+            """
+            SELECT COUNT(*)
+            FROM public.activity_logs
+            WHERE actor_role = 'SUPER_ADMIN'
+            """
+        )
+
+        total_count = cursor.fetchone()[0]
+
+        # 4. Retrieve current page.
+        cursor.execute(
+            """
+            SELECT
+                al.id,
+                al.actor_user_id,
+                u.username AS actor_username,
+                u.first_name AS actor_first_name,
+                u.last_name AS actor_last_name,
+                al.actor_role,
+                al.action,
+                al.entity_type,
+                al.entity_id,
+                al.organization_id,
+                o.name AS organization_name,
+                al.changes,
+                al.created_at
+
+            FROM public.activity_logs al
+
+            INNER JOIN public.users u
+                ON u.id = al.actor_user_id
+
+            LEFT JOIN public.organizations o
+                ON o.id = al.organization_id
+
+            WHERE al.actor_role = 'SUPER_ADMIN'
+
+            ORDER BY
+                al.created_at DESC,
+                al.id DESC
+
+            LIMIT %s
+            OFFSET %s
+            """,
+            [page_size, offset],
+        )
+
+        rows = cursor.fetchall()
+
+        activities = [
+            _row_to_dict(cursor, row)
+            for row in rows
+        ]
+
+    # 5. Calculate pagination metadata.
+    total_pages = (
+        (total_count + page_size - 1) // page_size
+    )
+
+    return {
+        "count": total_count,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "next_page": (
+            page + 1 if page < total_pages else None
+        ),
+        "previous_page": (
+            page - 1 if 1 < page <= total_pages else None
+        ),
+        "activities": activities,
+    }

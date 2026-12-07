@@ -202,3 +202,37 @@ class OrganizationPaginationSerializer(serializers.Serializer):
         min_value=1,
         max_value=100,
     )
+
+class SuperAdminActivityLogSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    actor_user_id = serializers.IntegerField()
+    actor_username = serializers.CharField()
+    actor_first_name = serializers.CharField(
+        allow_blank=True,
+        allow_null=True
+    )
+    actor_last_name = serializers.CharField(
+        allow_blank=True,
+        allow_null=True
+    )
+    actor_role = serializers.CharField()
+    action = serializers.CharField()
+    entity_type = serializers.CharField()
+    entity_id = serializers.IntegerField(allow_null=True)
+    organization_id = serializers.IntegerField(allow_null=True)
+    organization_name = serializers.CharField(
+        allow_null=True,
+        allow_blank=True
+    )
+    changes = serializers.JSONField()
+    created_at = serializers.DateTimeField()
+
+
+class SuperAdminActivityLogsResponseSerializer(serializers.Serializer):
+    count = serializers.IntegerField()
+    page = serializers.IntegerField()
+    page_size = serializers.IntegerField()
+    total_pages = serializers.IntegerField()
+    next_page = serializers.IntegerField(allow_null=True)
+    previous_page = serializers.IntegerField(allow_null=True)
+    activities = SuperAdminActivityLogSerializer(many=True)

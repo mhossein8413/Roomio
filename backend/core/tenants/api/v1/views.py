@@ -17,10 +17,11 @@ from tenants.services import (
     update_organization,
     update_organization_admin,
     update_organization_admin_status ,
-    get_organization_distribution
+    get_organization_distribution,
+    get_super_admin_activity_logs
 )
 
-from .serializers import OrganizationSerializer , OrganizationAdminCreateSerializer , OrganizationAdminUpdateSerializer , OrganizationPaginationSerializer
+from .serializers import OrganizationSerializer , OrganizationAdminCreateSerializer , OrganizationAdminUpdateSerializer , OrganizationPaginationSerializer , SuperAdminActivityLogsResponseSerializer
 
 
 from rest_framework.exceptions import ValidationError
@@ -555,6 +556,64 @@ class OrganizationDistributionView(APIView):
                 "message": "آمار توزیع مجموعه‌ها با موفقیت دریافت شد.",
                 "code": "organization_distribution_retrieved",
                 **result,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+class SuperAdminActivityLogsView(APIView):
+    """
+    Retrieve recent activities performed by SUPER_ADMIN users.
+    Supports pagination.
+    """
+
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+
+        # 1. Validate pagination parameters.
+        pagination_serializer = OrganizationPaginationSerializer(
+            data=request.query_params
+        )
+
+        pagination_serializer.is_valid(
+            raise_exception=True
+        )
+
+        pagination_data = pagination_serializer.validated_data
+
+        # 2. Retrieve activity logs.
+        try:
+            result = get_super_admin_activity_logs(
+                page=pagination_data["page"],
+                page_size=pagination_data["page_size"],
+            )
+
+        except DatabaseError:
+            logger.exception(
+                "Database error while retrieving super admin activity logs."
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت تاریخچه فعالیت‌ها.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # 3. Serialize response data.
+        response_serializer = SuperAdminActivityLogsResponseSerializer(
+            instance=result
+        )
+
+        # 4. Return paginated activity logs.
+        return Response(
+            {
+                "success": True,
+                "message": "تاریخچه فعالیت‌ها با موفقیت دریافت شد.",
+                "code": "activity_logs_retrieved",
+                **response_serializer.data,
             },
             status=status.HTTP_200_OK,
         )
