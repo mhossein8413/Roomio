@@ -1,5 +1,6 @@
 from django.db import connection, transaction
 from django.contrib.auth.hashers import make_password
+from tenants.audit import log_activity
 
 from rest_framework.exceptions import NotFound, ValidationError
 
@@ -11,13 +12,17 @@ def _row_to_dict(cursor, row):
     return dict(zip(columns, row))
 
 
-def create_organization(*, data, created_by):
+
+def create_organization(*, data, created_by, actor_role):
     """
-    Create a new organization using raw SQL.
+    Create an organization and log the activity
+    within the same database transaction.
     """
 
     with transaction.atomic():
         with connection.cursor() as cursor:
+
+            # 1. Create organization.
             cursor.execute(
                 """
                 INSERT INTO public.organizations (
@@ -55,16 +60,62 @@ def create_organization(*, data, created_by):
             )
 
             row = cursor.fetchone()
+            organization = _row_to_dict(cursor, row)
 
-            return _row_to_dict(cursor, row)
+            # 2. Record organization creation.
+            log_activity(
+                cursor=cursor,
+                actor_user_id=created_by,
+                actor_role=actor_role,
+                action="ORGANIZATION_CREATED",
+                entity_type="ORGANIZATION",
+                entity_id=organization["id"],
+                organization_id=organization["id"],
+                changes={
+                    "name": {
+                        "new": organization["name"]
+                    },
+                    "organization_type": {
+                        "new": organization["organization_type"]
+                    }
+                },
+            )
+
+            return organization
 
 
-def get_organizations():
+
+
+def get_organizations(*, page=1, page_size=10):
     """
-    Retrieve all organizations using raw SQL.
+    Retrieve organizations with pagination.
+    Newest organizations appear first.
+    Uses raw SQL without Django ORM.
     """
+
+    # 1. Validate pagination parameters.
+    if page < 1:
+        raise ValueError("Page must be greater than zero.")
+
+    if not 1 <= page_size <= 100:
+        raise ValueError("Page size must be between 1 and 100.")
+
+    # 2. Calculate offset.
+    offset = (page - 1) * page_size
 
     with connection.cursor() as cursor:
+
+        # 3. Get total number of organizations.
+        cursor.execute(
+            """
+            SELECT COUNT(*)
+            FROM public.organizations
+            """
+        )
+
+        total_count = cursor.fetchone()[0]
+
+        # 4. Retrieve current page.
         cursor.execute(
             """
             SELECT
@@ -81,30 +132,53 @@ def get_organizations():
                 updated_at
             FROM public.organizations
             ORDER BY created_at DESC, id DESC
-            """
+            LIMIT %s
+            OFFSET %s
+            """,
+            [page_size, offset],
         )
 
         rows = cursor.fetchall()
 
-        return [
+        organizations = [
             _row_to_dict(cursor, row)
             for row in rows
         ]
+
+    # 5. Calculate pagination metadata.
+    total_pages = (
+        (total_count + page_size - 1) // page_size
+    )
+
+    return {
+        "count": total_count,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "next_page": (
+            page + 1 if page < total_pages else None
+        ),
+        "previous_page": (
+            page - 1 if page > 1 and page <= total_pages + 1
+            else None
+        ),
+        "organizations": organizations,
+    }
+
 
 def create_organization_admin(
     *,
     organization_id,
     data,
     assigned_by,
+    actor_role,
 ):
     """
-    Create an organization administrator and assign them
-    to the requested organization using raw SQL.
+    Create an organization administrator and record
+    the creation activity in the same transaction.
     """
 
     national_id = data["national_id"]
-
-    # Hash the national ID as the temporary password.
     password_hash = make_password(national_id)
 
     with transaction.atomic():
@@ -124,9 +198,7 @@ def create_organization_admin(
             organization = cursor.fetchone()
 
             if organization is None:
-                raise NotFound(
-                    "مجموعه موردنظر پیدا نشد."
-                )
+                raise NotFound("مجموعه موردنظر پیدا نشد.")
 
             if not organization[1]:
                 raise ValidationError(
@@ -138,14 +210,12 @@ def create_organization_admin(
                 """
                 SELECT
                     EXISTS (
-                        SELECT 1
-                        FROM public.users
+                        SELECT 1 FROM public.users
                         WHERE LOWER(TRIM(username)) =
                               LOWER(TRIM(%s))
                     ),
                     EXISTS (
-                        SELECT 1
-                        FROM public.users
+                        SELECT 1 FROM public.users
                         WHERE LOWER(TRIM(email)) =
                               LOWER(TRIM(%s))
                     )
@@ -168,7 +238,7 @@ def create_organization_admin(
                     "email": "این ایمیل قبلاً ثبت شده است."
                 })
 
-            # 3. Create user account.
+            # 3. Create administrator account.
             cursor.execute(
                 """
                 INSERT INTO public.users (
@@ -208,7 +278,7 @@ def create_organization_admin(
 
             user = cursor.fetchone()
 
-            # 4. Assign user to organization.
+            # 4. Create organization membership.
             cursor.execute(
                 """
                 INSERT INTO public.organization_memberships (
@@ -236,7 +306,37 @@ def create_organization_admin(
 
             membership = cursor.fetchone()
 
-            # 5. Prepare response data.
+            # 5. Record administrator creation.
+            log_activity(
+                cursor=cursor,
+                actor_user_id=assigned_by,
+                actor_role=actor_role,
+                action="ORGANIZATION_ADMIN_CREATED",
+                entity_type="USER",
+                entity_id=user[0],
+                organization_id=organization_id,
+                changes={
+                    "username": {
+                        "new": user[1]
+                    },
+                    "first_name": {
+                        "new": user[2]
+                    },
+                    "last_name": {
+                        "new": user[3]
+                    },
+                    "email": {
+                        "new": user[4]
+                    },
+                    "role": {
+                        "new": user[5]
+                    },
+                    "membership_id": {
+                        "new": membership[0]
+                    }
+                },
+            )
+
             return {
                 "admin": {
                     "id": user[0],
@@ -257,7 +357,6 @@ def create_organization_admin(
                     "assigned_by": membership[5],
                 },
             }
-
 
 def get_organization_admins(*, organization_id):
     """
@@ -451,9 +550,17 @@ def get_organization_detail(*, organization_id):
     return organization
 
 
-def update_organization(*, organization_id, data):
+
+def update_organization(
+    *,
+    organization_id,
+    data,
+    actor_user_id,
+    actor_role,
+):
     """
-    Partially update an organization using raw SQL.
+    Update an organization and record actual field changes
+    within the same database transaction.
     """
 
     allowed_fields = (
@@ -473,16 +580,27 @@ def update_organization(*, organization_id, data):
 
     if not updates:
         raise ValidationError(
-            "حداقل یک فیلد برای ویرایش باید ارسال شود."
+            "حداقل یک فیلد برای ویرایش ارسال کنید."
         )
 
     with transaction.atomic():
         with connection.cursor() as cursor:
 
-            # 1. Check organization existence and lock its row.
+            # 1. Retrieve and lock the organization.
             cursor.execute(
                 """
-                SELECT id
+                SELECT
+                    id,
+                    name,
+                    organization_type,
+                    description,
+                    contact_phone,
+                    contact_email,
+                    address,
+                    is_active,
+                    created_by,
+                    created_at,
+                    updated_at
                 FROM public.organizations
                 WHERE id = %s
                 FOR UPDATE
@@ -490,18 +608,34 @@ def update_organization(*, organization_id, data):
                 [organization_id],
             )
 
-            if cursor.fetchone() is None:
+            row = cursor.fetchone()
+
+            if row is None:
                 raise NotFound(
                     "مجموعه موردنظر پیدا نشد."
                 )
 
-            # 2. Build update query using allowed fields only.
+            old_organization = _row_to_dict(cursor, row)
+
+            # 2. Keep only fields whose values actually changed.
+            actual_updates = {
+                field: value
+                for field, value in updates.items()
+                if old_organization[field] != value
+            }
+
+            # No effective change: do not create an audit event.
+            if not actual_updates:
+                return old_organization
+
+            # 3. Update organization.
             set_clause = ", ".join(
                 f"{field} = %s"
-                for field in updates
+                for field in actual_updates
             )
 
-            query = f"""
+            cursor.execute(
+                f"""
                 UPDATE public.organizations
                 SET
                     {set_clause},
@@ -519,30 +653,63 @@ def update_organization(*, organization_id, data):
                     created_by,
                     created_at,
                     updated_at
-            """
-
-            cursor.execute(
-                query,
-                [*updates.values(), organization_id],
+                """,
+                [*actual_updates.values(), organization_id],
             )
 
-            row = cursor.fetchone()
+            updated_organization = _row_to_dict(
+                cursor,
+                cursor.fetchone(),
+            )
 
-            return _row_to_dict(cursor, row)
+            # 4. Build before/after changes.
+            changes = {
+                field: {
+                    "old": old_organization[field],
+                    "new": updated_organization[field],
+                }
+                for field in actual_updates
+            }
+
+            # 5. Record activity in the same transaction.
+            log_activity(
+                cursor=cursor,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                action="ORGANIZATION_UPDATED",
+                entity_type="ORGANIZATION",
+                entity_id=organization_id,
+                organization_id=organization_id,
+                changes=changes,
+            )
+
+            return updated_organization
 
 
-def update_organization_status(*, organization_id, is_active):
+
+
+def update_organization_status(
+    *,
+    organization_id,
+    is_active,
+    actor_user_id,
+    actor_role,
+):
     """
-    Activate or deactivate an organization using raw SQL.
+    Update organization status and record the activity
+    within the same database transaction.
     """
 
     with transaction.atomic():
         with connection.cursor() as cursor:
 
-            # 1. Check organization existence and lock its record.
+            # 1. Retrieve and lock organization.
             cursor.execute(
                 """
-                SELECT id
+                SELECT
+                    id,
+                    name,
+                    is_active
                 FROM public.organizations
                 WHERE id = %s
                 FOR UPDATE
@@ -550,12 +717,43 @@ def update_organization_status(*, organization_id, is_active):
                 [organization_id],
             )
 
-            if cursor.fetchone() is None:
+            old_row = cursor.fetchone()
+
+            if old_row is None:
                 raise NotFound(
                     "مجموعه موردنظر پیدا نشد."
                 )
 
-            # 2. Update organization status.
+            old_organization = _row_to_dict(
+                cursor,
+                old_row,
+            )
+
+            old_status = old_organization["is_active"]
+
+            # 2. Avoid unnecessary updates and logs.
+            if old_status == is_active:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        name,
+                        organization_type,
+                        is_active,
+                        updated_at
+                    FROM public.organizations
+                    WHERE id = %s
+                    """,
+                    [organization_id],
+                )
+
+                return _row_to_dict(
+                    cursor,
+                    cursor.fetchone(),
+                )
+
+            # 3. Update organization status.
             cursor.execute(
                 """
                 UPDATE public.organizations
@@ -573,9 +771,30 @@ def update_organization_status(*, organization_id, is_active):
                 [is_active, organization_id],
             )
 
-            row = cursor.fetchone()
+            organization = _row_to_dict(
+                cursor,
+                cursor.fetchone(),
+            )
 
-            return _row_to_dict(cursor, row)
+            # 4. Record activity.
+            log_activity(
+                cursor=cursor,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                action="ORGANIZATION_STATUS_CHANGED",
+                entity_type="ORGANIZATION",
+                entity_id=organization_id,
+                organization_id=organization_id,
+                changes={
+                    "is_active": {
+                        "old": old_status,
+                        "new": is_active,
+                    }
+                },
+            )
+
+            return organization
+
 
 
 def update_organization_admin(
@@ -583,11 +802,12 @@ def update_organization_admin(
     organization_id,
     admin_id,
     data,
+    actor_user_id,
+    actor_role,
 ):
     """
-    Update an organization administrator's account information.
-    Only an administrator assigned to the specified organization
-    can be updated through this operation.
+    Update organization administrator information
+    and record the changes in activity_logs.
     """
 
     allowed_fields = (
@@ -611,12 +831,14 @@ def update_organization_admin(
     with transaction.atomic():
         with connection.cursor() as cursor:
 
-            # 1. Verify membership and lock the records.
+            # 1. Find and lock administrator membership and user.
             cursor.execute(
                 """
                 SELECT
                     u.id,
                     u.username,
+                    u.first_name,
+                    u.last_name,
                     u.email
                 FROM public.organization_memberships om
                 INNER JOIN public.users u
@@ -629,14 +851,16 @@ def update_organization_admin(
                 [organization_id, admin_id],
             )
 
-            existing_user = cursor.fetchone()
+            row = cursor.fetchone()
 
-            if existing_user is None:
+            if row is None:
                 raise NotFound(
                     "مدیر موردنظر در این مجموعه پیدا نشد."
                 )
 
-            # 2. Check username uniqueness.
+            old_user = _row_to_dict(cursor, row)
+
+            # 2. Validate username uniqueness.
             if "username" in updates:
                 cursor.execute(
                     """
@@ -653,12 +877,10 @@ def update_organization_admin(
 
                 if cursor.fetchone()[0]:
                     raise ValidationError({
-                        "username": (
-                            "این نام کاربری قبلاً ثبت شده است."
-                        )
+                        "username": "این نام کاربری قبلاً ثبت شده است."
                     })
 
-            # 3. Check email uniqueness.
+            # 3. Validate email uniqueness.
             if "email" in updates:
                 cursor.execute(
                     """
@@ -675,15 +897,30 @@ def update_organization_admin(
 
                 if cursor.fetchone()[0]:
                     raise ValidationError({
-                        "email": (
-                            "این ایمیل قبلاً ثبت شده است."
-                        )
+                        "email": "این ایمیل قبلاً ثبت شده است."
                     })
 
-            # 4. Update allowed user fields.
+            # 4. Keep only fields that actually changed.
+            actual_updates = {
+                field: value
+                for field, value in updates.items()
+                if old_user[field] != value
+            }
+
+            # 5. Return without creating an unnecessary log.
+            if not actual_updates:
+                return {
+                    "id": admin_id,
+                    "username": old_user["username"],
+                    "first_name": old_user["first_name"],
+                    "last_name": old_user["last_name"],
+                    "email": old_user["email"],
+                }
+
+            # 6. Update user information.
             set_clause = ", ".join(
                 f"{field} = %s"
-                for field in updates
+                for field in actual_updates
             )
 
             cursor.execute(
@@ -705,63 +942,91 @@ def update_organization_admin(
                     created_at,
                     updated_at
                 """,
-                [*updates.values(), admin_id],
+                [*actual_updates.values(), admin_id],
             )
 
-            updated_user = cursor.fetchone()
+            updated_user = _row_to_dict(
+                cursor,
+                cursor.fetchone(),
+            )
 
-            return _row_to_dict(cursor, updated_user)
+            # 7. Build before/after changes.
+            changes = {
+                field: {
+                    "old": old_user[field],
+                    "new": updated_user[field],
+                }
+                for field in actual_updates
+            }
 
+            # 8. Record administrator update.
+            log_activity(
+                cursor=cursor,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                action="ORGANIZATION_ADMIN_UPDATED",
+                entity_type="USER",
+                entity_id=admin_id,
+                organization_id=organization_id,
+                changes=changes,
+            )
+
+            return updated_user
 
 def update_organization_admin_status(
     *,
     organization_id,
     admin_id,
     is_active,
+    actor_user_id,
+    actor_role,
 ):
-    """
-    Activate or deactivate an administrator's membership
-    in a specific organization using raw SQL.
-    """
-
     with transaction.atomic():
         with connection.cursor() as cursor:
-
-            # 1. Find and lock the administrator membership.
             cursor.execute(
                 """
                 SELECT
                     om.id,
-                    om.organization_id,
-                    om.user_id
-                FROM public.organization_memberships om
-                INNER JOIN public.users u
-                    ON u.id = om.user_id
-                WHERE om.organization_id = %s
-                  AND u.id = %s
-                  AND u.role = 'ORGANIZATION_ADMIN'
+                    om.user_id,
+                    om.is_active,
+                    u.username
+                FROM organization_memberships om
+                JOIN users u ON u.id = om.user_id
+                WHERE
+                    om.organization_id = %s
+                    AND om.user_id = %s
+                    AND u.role = 'ORG_ADMIN'
                 FOR UPDATE OF om
                 """,
                 [organization_id, admin_id],
             )
 
-            membership = cursor.fetchone()
+            row = cursor.fetchone()
 
-            if membership is None:
-                raise NotFound(
-                    "مدیر موردنظر در این مجموعه پیدا نشد."
-                )
+            if not row:
+                raise NotFound("ادمین موردنظر در این سازمان یافت نشد.")
 
-            # 2. Update membership status only.
+            membership_id, user_id, old_status, username = row
+
+            # اگر وضعیت تغییری نکرده باشد، رویداد ثبت نمی‌کنیم.
+            if old_status == is_active:
+                return {
+                    "membership_id": membership_id,
+                    "user_id": user_id,
+                    "username": username,
+                    "organization_id": organization_id,
+                    "is_active": old_status,
+                }
+
             cursor.execute(
                 """
-                UPDATE public.organization_memberships
+                UPDATE organization_memberships
                 SET
                     is_active = %s,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
                 RETURNING
-                    id AS membership_id,
+                    id,
                     organization_id,
                     user_id,
                     membership_role,
@@ -770,9 +1035,28 @@ def update_organization_admin_status(
                     created_at,
                     updated_at
                 """,
-                [is_active, membership[0]],
+                [is_active, membership_id],
             )
 
-            row = cursor.fetchone()
+            updated_membership = _row_to_dict(
+                cursor,
+                cursor.fetchone(),
+            )
 
-            return _row_to_dict(cursor, row)
+            log_activity(
+                cursor=cursor,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                action="ORGANIZATION_ADMIN_STATUS_CHANGED",
+                entity_type="ORGANIZATION_MEMBERSHIP",
+                entity_id=membership_id,
+                organization_id=organization_id,
+                changes={
+                    "is_active": {
+                        "old": old_status,
+                        "new": is_active,
+                    }
+                },
+            )
+
+            return updated_membership

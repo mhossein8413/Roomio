@@ -184,3 +184,21 @@ class OrganizationAdminStatusSerializer(serializers.Serializer):
     """
 
     is_active = serializers.BooleanField(required=True)
+
+class OrganizationPaginationSerializer(serializers.Serializer):
+    """
+    Validate organization pagination parameters.
+    """
+
+    page = serializers.IntegerField(
+        required=False,
+        default=1,
+        min_value=1,
+    )
+
+    page_size = serializers.IntegerField(
+        required=False,
+        default=10,
+        min_value=1,
+        max_value=100,
+    )

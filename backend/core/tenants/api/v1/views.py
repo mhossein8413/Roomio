@@ -19,7 +19,8 @@ from tenants.services import (
     update_organization_admin_status
 )
 
-from .serializers import OrganizationSerializer , OrganizationAdminCreateSerializer , OrganizationAdminUpdateSerializer
+from .serializers import OrganizationSerializer , OrganizationAdminCreateSerializer , OrganizationAdminUpdateSerializer , OrganizationPaginationSerializer
+
 
 from rest_framework.exceptions import ValidationError
 
@@ -34,13 +35,27 @@ class OrganizationListCreateView(APIView):
 
     permission_classes = [IsSuperAdmin]
 
+    
     def get(self, request):
         """
-        GET: Retrieve all organizations.
+        GET: Retrieve paginated organizations.
         """
 
+        # 1. Validate pagination parameters.
+        pagination_serializer = OrganizationPaginationSerializer(
+            data=request.query_params
+        )
+
+        pagination_serializer.is_valid(raise_exception=True)
+
+        pagination_data = pagination_serializer.validated_data
+
+        # 2. Retrieve organizations.
         try:
-            organizations = get_organizations()
+            result = get_organizations(
+                page=pagination_data["page"],
+                page_size=pagination_data["page_size"],
+            )
 
         except DatabaseError:
             logger.exception(
@@ -56,16 +71,23 @@ class OrganizationListCreateView(APIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
+        # 3. Return paginated response.
         return Response(
             {
                 "success": True,
                 "message": "فهرست مجموعه‌ها با موفقیت دریافت شد.",
                 "code": "organizations_retrieved",
-                "count": len(organizations),
-                "organizations": organizations,
+                "count": result["count"],
+                "page": result["page"],
+                "page_size": result["page_size"],
+                "total_pages": result["total_pages"],
+                "next_page": result["next_page"],
+                "previous_page": result["previous_page"],
+                "organizations": result["organizations"],
             },
             status=status.HTTP_200_OK,
         )
+
 
     def post(self, request):
         """
@@ -77,8 +99,9 @@ class OrganizationListCreateView(APIView):
 
         try:
             organization = create_organization(
-                data=serializer.validated_data,
-                created_by=request.user.id,
+            data=serializer.validated_data,
+            created_by=request.user.id,
+            actor_role=request.user.role,
             )
 
         except DatabaseError:
@@ -127,9 +150,10 @@ class OrganizationAdminCreateView(APIView):
         # 2. Create user and organization membership.
         try:
             result = create_organization_admin(
-                organization_id=organization_id,
-                data=serializer.validated_data,
-                assigned_by=request.user.id,
+            organization_id=organization_id,
+            data=serializer.validated_data,
+            assigned_by=request.user.id,
+            actor_role=request.user.role,
             )
 
         except DatabaseError:
@@ -259,9 +283,9 @@ class OrganizationAdminDetailView(APIView):
         # 2. Update administrator information.
         try:
             admin = update_organization_admin(
-                organization_id=organization_id,
-                admin_id=admin_id,
-                data=serializer.validated_data,
+            organization_id=organization_id,
+            admin_id=admin_id,
+            data=serializer.validated_data,
             )
 
         except DatabaseError:
@@ -355,8 +379,10 @@ class OrganizationDetailView(APIView):
         # 2. Update organization.
         try:
             organization = update_organization(
-                organization_id=organization_id,
-                data=serializer.validated_data,
+            organization_id=organization_id,
+            data=serializer.validated_data,
+            actor_user_id=request.user.id,
+            actor_role=request.user.role,
             )
 
         except DatabaseError:
@@ -404,9 +430,11 @@ class OrganizationStatusView(APIView):
         # 2. Update organization status.
         try:
             organization = update_organization_status(
-                organization_id=organization_id,
-                is_active=serializer.validated_data["is_active"],
-            )
+            organization_id=organization_id,
+            is_active=serializer.validated_data["is_active"],
+            actor_user_id=request.user.id,
+            actor_role=request.user.role,
+        )
 
         except DatabaseError:
             logger.exception(
@@ -457,9 +485,11 @@ class OrganizationAdminStatusView(APIView):
         # 2. Update membership status.
         try:
             membership = update_organization_admin_status(
-                organization_id=organization_id,
-                admin_id=admin_id,
-                is_active=serializer.validated_data["is_active"],
+            organization_id=organization_id,
+            admin_id=admin_id,
+            is_active=serializer.validated_data["is_active"],
+            actor_user_id=request.user.id,
+            actor_role=request.user.role,
             )
 
         except DatabaseError:
