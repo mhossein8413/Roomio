@@ -21,7 +21,7 @@ from tenants.services import (
     get_super_admin_activity_logs
 )
 
-from .serializers import OrganizationSerializer , OrganizationAdminCreateSerializer , OrganizationAdminUpdateSerializer , OrganizationPaginationSerializer , SuperAdminActivityLogsResponseSerializer
+from .serializers import OrganizationSerializer , OrganizationAdminCreateSerializer , OrganizationAdminUpdateSerializer , OrganizationPaginationSerializer , SuperAdminActivityLogsResponseSerializer, OrganizationStatusSerializer
 
 
 from rest_framework.exceptions import ValidationError
