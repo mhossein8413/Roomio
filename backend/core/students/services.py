@@ -49,6 +49,18 @@ REQUIRED_LIFESTYLE_FIELDS = (
     "smoking_habit",
 )
 
+def _jsonb_array(value):
+    if value is None:
+        return []
+
+    if isinstance(value, str):
+        value = json.loads(value)
+
+    if not isinstance(value, list):
+        raise ValueError("Expected a JSON array from database.")
+
+    return value
+
 def _row_to_dict(cursor, row):
     columns = [column[0] for column in cursor.description]
     return dict(zip(columns, row))
@@ -603,8 +615,8 @@ def get_student_profile(*, user_id):
         "social_level": data["social_level"],
         "guest_policy": data["guest_policy"],
         "smoking_habit": data["smoking_habit"],
-        "sensitivities": data["sensitivities"] or [],
-        "interests": data["interests"] or [],
+        "sensitivities": _jsonb_array(data["sensitivities"]),
+        "interests": _jsonb_array(data["interests"]),
         "is_completed": bool(data["lifestyle_is_completed"]),
         "completed_at": data["completed_at"],
     }
