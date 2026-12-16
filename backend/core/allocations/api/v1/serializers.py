@@ -52,3 +52,16 @@ class BedReservationReviewSerializer(serializers.Serializer):
             })
         attrs["decision_note"] = note or None
         return attrs
+
+
+
+class StudentBedReservationListQuerySerializer(serializers.Serializer):
+    """Validate filters and pagination for the student's reservation history."""
+
+    status = serializers.ChoiceField(
+        choices=["ALL", "PENDING", "APPROVED", "REJECTED", "CANCELLED", "COMPLETED"],
+        required=False,
+        default="ALL",
+    )
+    page = serializers.IntegerField(required=False, min_value=1, default=1)
+    page_size = serializers.IntegerField(required=False, min_value=1, max_value=100, default=20)

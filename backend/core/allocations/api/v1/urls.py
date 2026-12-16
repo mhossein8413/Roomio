@@ -2,6 +2,7 @@ from django.urls import path
 
 from .views import (
     StudentBedReservationCreateView,
+    StudentBedReservationCancelView,
     OrganizationBedReservationListView,
     OrganizationBedReservationReviewView,
 )
@@ -11,7 +12,12 @@ urlpatterns = [
     path(
         "reservations/",
         StudentBedReservationCreateView.as_view(),
-        name="student-bed-reservation-create",
+        name="student-bed-reservation-list-create",
+    ),
+    path(
+        "reservations/<int:reservation_id>/cancel/",
+        StudentBedReservationCancelView.as_view(),
+        name="student-bed-reservation-cancel",
     ),
     path(
         "organizations/<int:organization_id>/reservations/",

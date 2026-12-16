@@ -108,6 +108,7 @@ class StudentProfileView(APIView):
     """
 
     permission_classes = [IsStudent]
+    allow_incomplete_student_profile = True
 
     def get(self, request):
         """

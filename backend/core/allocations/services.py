@@ -585,3 +585,252 @@ def review_bed_reservation(
                     "reservation": "دانشجو در بازه زمانی درخواست، رزرو دیگری دارد."
                 }) from exc
         raise
+
+
+
+def get_student_bed_reservations(
+    *,
+    user_id,
+    status_filter="ALL",
+    page=1,
+    page_size=20,
+):
+    """List all bed reservations belonging to the authenticated student."""
+
+    if page < 1:
+        raise ValueError("Page must be greater than zero.")
+    if not 1 <= page_size <= 100:
+        raise ValueError("Page size must be between 1 and 100.")
+
+    allowed_statuses = {
+        "ALL", "PENDING", "APPROVED", "REJECTED", "CANCELLED", "COMPLETED"
+    }
+    status_filter = (status_filter or "ALL").upper()
+    if status_filter not in allowed_statuses:
+        raise ValueError("Unsupported reservation status filter.")
+
+    offset = (page - 1) * page_size
+    status_sql = "" if status_filter == "ALL" else "AND br.status = %s"
+
+    with connection.cursor() as cursor:
+        # Resolve the profile from the authenticated user. The client never
+        # supplies a student_profile_id, preventing horizontal data access.
+        cursor.execute(
+            """
+            SELECT sp.id
+            FROM public.student_profiles sp
+            JOIN public.users u ON u.id = sp.user_id
+            WHERE sp.user_id = %s
+              AND u.role = 'STUDENT'
+              AND u.is_active = TRUE
+            LIMIT 1
+            """,
+            [user_id],
+        )
+        profile_row = cursor.fetchone()
+        if profile_row is None:
+            raise PermissionDenied(
+                "برای حساب دانشجویی شما پروفایل فعالی پیدا نشد."
+            )
+        student_profile_id = profile_row[0]
+
+        base_from = f"""
+            FROM public.bed_reservations br
+            JOIN public.student_profiles sp
+                ON sp.id = br.student_profile_id
+            JOIN public.users u
+                ON u.id = sp.user_id
+            JOIN public.beds bd
+                ON bd.id = br.bed_id
+            JOIN public.rooms r
+                ON r.id = bd.room_id
+            JOIN public.blocks b
+                ON b.id = r.block_id
+            LEFT JOIN public.users reviewer
+                ON reviewer.id = br.reviewed_by
+            LEFT JOIN LATERAL (
+                SELECT sr.student_number
+                FROM public.student_registry sr
+                WHERE sr.user_id = u.id
+                  AND sr.organization_id = b.organization_id
+                ORDER BY sr.created_at DESC, sr.id DESC
+                LIMIT 1
+            ) registry ON TRUE
+            WHERE br.student_profile_id = %s
+            {status_sql}
+        """
+        params = [student_profile_id]
+        if status_filter != "ALL":
+            params.append(status_filter)
+
+        cursor.execute("SELECT COUNT(*) " + base_from, params)
+        total_count = cursor.fetchone()[0]
+
+        cursor.execute(
+            """
+            SELECT
+                br.id,
+                br.student_profile_id,
+                br.bed_id,
+                bd.bed_number,
+                r.id AS room_id,
+                r.room_number,
+                r.floor_number,
+                b.id AS block_id,
+                b.organization_id,
+                b.name AS building,
+                registry.student_number,
+                br.start_date,
+                br.end_date,
+                br.status,
+                br.reviewed_by,
+                CASE
+                    WHEN reviewer.id IS NULL THEN NULL
+                    ELSE CONCAT_WS(' ', reviewer.first_name, reviewer.last_name)
+                END AS reviewer_name,
+                br.reviewed_at,
+                br.decision_note,
+                br.created_at,
+                br.updated_at
+            """ + base_from + """
+            ORDER BY br.created_at DESC, br.id DESC
+            LIMIT %s OFFSET %s
+            """,
+            [*params, page_size, offset],
+        )
+        columns = [column[0] for column in cursor.description]
+        reservations = [
+            dict(zip(columns, row)) for row in cursor.fetchall()
+        ]
+
+    total_pages = (total_count + page_size - 1) // page_size
+    return {
+        "count": total_count,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "next_page": page + 1 if page < total_pages else None,
+        "previous_page": page - 1 if page > 1 else None,
+        "reservations": reservations,
+    }
+
+
+def cancel_bed_reservation(*, user_id, reservation_id):
+    """Cancel a pending reservation owned by the authenticated student.
+
+    Locks are acquired in the same order used by create and review:
+    student profile -> bed -> reservation. This prevents a race between
+    student cancellation and an administrator's approval/rejection.
+    """
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            # Resolve the reservation only if it belongs to this user.
+            cursor.execute(
+                """
+                SELECT br.student_profile_id, br.bed_id
+                FROM public.bed_reservations br
+                JOIN public.student_profiles sp
+                    ON sp.id = br.student_profile_id
+                JOIN public.users u
+                    ON u.id = sp.user_id
+                WHERE br.id = %s
+                  AND sp.user_id = %s
+                  AND u.role = 'STUDENT'
+                  AND u.is_active = TRUE
+                """,
+                [reservation_id, user_id],
+            )
+            target = cursor.fetchone()
+            if target is None:
+                raise NotFound("درخواست رزرو موردنظر پیدا نشد.")
+
+            student_profile_id, bed_id = target
+
+            # Lock the student profile first (same lock order as create/review).
+            cursor.execute(
+                """
+                SELECT id
+                FROM public.student_profiles
+                WHERE id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                [student_profile_id, user_id],
+            )
+            if cursor.fetchone() is None:
+                raise NotFound("پروفایل دانشجو پیدا نشد.")
+
+            # Lock the bed even if it has since been deactivated; cancellation
+            # must remain possible for an existing pending request.
+            cursor.execute(
+                """
+                SELECT
+                    bd.id,
+                    bd.bed_number,
+                    r.id AS room_id,
+                    r.room_number,
+                    r.floor_number,
+                    b.name AS building
+                FROM public.beds bd
+                JOIN public.rooms r ON r.id = bd.room_id
+                JOIN public.blocks b ON b.id = r.block_id
+                WHERE bd.id = %s
+                FOR UPDATE OF bd
+                """,
+                [bed_id],
+            )
+            bed_row = cursor.fetchone()
+            if bed_row is None:
+                raise NotFound("تخت درخواست‌شده پیدا نشد.")
+            bed = _row_to_dict(cursor, bed_row)
+
+            # Re-read and lock the reservation after acquiring parent locks.
+            cursor.execute(
+                """
+                SELECT id, status
+                FROM public.bed_reservations
+                WHERE id = %s
+                  AND student_profile_id = %s
+                FOR UPDATE
+                """,
+                [reservation_id, student_profile_id],
+            )
+            reservation_row = cursor.fetchone()
+            if reservation_row is None:
+                raise NotFound("درخواست رزرو موردنظر پیدا نشد.")
+
+            if reservation_row[1] != "PENDING":
+                raise ValidationError({
+                    "status": "فقط درخواست‌های در انتظار بررسی قابل لغو هستند."
+                })
+
+            cursor.execute(
+                """
+                UPDATE public.bed_reservations
+                SET status = 'CANCELLED',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                RETURNING
+                    id,
+                    student_profile_id,
+                    bed_id,
+                    start_date,
+                    end_date,
+                    status,
+                    reviewed_by,
+                    reviewed_at,
+                    decision_note,
+                    created_at,
+                    updated_at
+                """,
+                [reservation_id],
+            )
+            reservation = _row_to_dict(cursor, cursor.fetchone())
+            reservation.update({
+                "bed_number": bed["bed_number"],
+                "room_id": bed["room_id"],
+                "room_number": bed["room_number"],
+                "floor_number": bed["floor_number"],
+                "building": bed["building"],
+            })
+            return reservation
