@@ -296,6 +296,9 @@ class OrganizationAdminDetailView(APIView):
             organization_id=organization_id,
             admin_id=admin_id,
             data=serializer.validated_data,
+            actor_user_id=request.user.id,
+            actor_role=request.user.role
+
             )
 
         except DatabaseError:
