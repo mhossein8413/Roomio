@@ -1063,13 +1063,15 @@ def update_organization_admin_status(
             return updated_membership
 
 
+
 def get_organization_distribution():
     """
-    Return organization distribution including all supported types,
-    even when a type has zero organizations.
+    Return organization distribution and organization administrator counts.
+    Uses raw SQL without Django ORM.
     """
 
     with connection.cursor() as cursor:
+        # 1. Retrieve organization distribution by type.
         cursor.execute("""
             WITH organization_types AS (
                 SELECT *
@@ -1106,6 +1108,39 @@ def get_organization_distribution():
 
         rows = cursor.fetchall()
 
+        # 2. Count unique organization administrators.
+        cursor.execute("""
+            WITH manager_access AS (
+                SELECT
+                    u.id AS user_id,
+                    BOOL_OR(
+                        u.is_active = TRUE
+                        AND om.is_active = TRUE
+                        AND o.is_active = TRUE
+                    ) AS has_active_access
+                FROM public.users u
+                INNER JOIN public.organization_memberships om
+                    ON om.user_id = u.id
+                INNER JOIN public.organizations o
+                    ON o.id = om.organization_id
+                WHERE u.role = 'ORGANIZATION_ADMIN'
+                  AND om.membership_role = 'ADMIN'
+                GROUP BY u.id
+            )
+            SELECT
+                COUNT(*) AS total_count,
+                COUNT(*) FILTER (
+                    WHERE has_active_access = TRUE
+                ) AS active_count,
+                COUNT(*) FILTER (
+                    WHERE has_active_access = FALSE
+                ) AS inactive_count
+            FROM manager_access;
+        """)
+
+        manager_row = cursor.fetchone()
+
+    # 3. Prepare organization distribution.
     distribution = []
 
     total_organizations = 0
@@ -1129,6 +1164,7 @@ def get_organization_distribution():
             "inactive_count": inactive_count,
         })
 
+    # 4. Calculate organization percentages.
     for item in distribution:
         item["percentage"] = (
             round(item["count"] * 100 / total_organizations, 2)
@@ -1136,10 +1172,14 @@ def get_organization_distribution():
             else 0
         )
 
+    # 5. Return combined dashboard statistics.
     return {
         "total_organizations": total_organizations,
         "active_organizations": active_organizations,
         "inactive_organizations": inactive_organizations,
+        "total_organization_admins": int(manager_row[0]),
+        "active_organization_admins": int(manager_row[1]),
+        "inactive_organization_admins": int(manager_row[2]),
         "distribution": distribution,
     }
 
