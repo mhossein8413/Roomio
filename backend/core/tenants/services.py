@@ -688,6 +688,7 @@ def update_organization(
 
 
 
+
 def update_organization_status(
     *,
     organization_id,
@@ -741,7 +742,8 @@ def update_organization_status(
                         name,
                         organization_type,
                         is_active,
-                        updated_at
+                        updated_at,
+                        created_at
                     FROM public.organizations
                     WHERE id = %s
                     """,
@@ -766,7 +768,8 @@ def update_organization_status(
                     name,
                     organization_type,
                     is_active,
-                    updated_at
+                    updated_at,
+                    created_at
                 """,
                 [is_active, organization_id],
             )
@@ -794,8 +797,6 @@ def update_organization_status(
             )
 
             return organization
-
-
 
 def update_organization_admin(
     *,

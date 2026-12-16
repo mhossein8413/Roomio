@@ -185,6 +185,13 @@ class OrganizationAdminStatusSerializer(serializers.Serializer):
 
     is_active = serializers.BooleanField(required=True)
 
+class OrganizationStatusSerializer(serializers.Serializer):
+    """
+    Validate organization activation status.
+    """
+
+    is_active = serializers.BooleanField(required=True)
+    
 class OrganizationPaginationSerializer(serializers.Serializer):
     """
     Validate organization pagination parameters.

@@ -16,13 +16,21 @@ from tenants.services import (
     get_organization_detail,
     update_organization,
     update_organization_admin,
-    update_organization_admin_status ,
+    update_organization_admin_status,
+    update_organization_status,
     get_organization_distribution,
-    get_super_admin_activity_logs
+    get_super_admin_activity_logs,
 )
 
-from .serializers import OrganizationSerializer , OrganizationAdminCreateSerializer , OrganizationAdminUpdateSerializer , OrganizationPaginationSerializer , SuperAdminActivityLogsResponseSerializer, OrganizationStatusSerializer
-
+from .serializers import (
+    OrganizationSerializer,
+    OrganizationAdminCreateSerializer,
+    OrganizationAdminUpdateSerializer,
+    OrganizationPaginationSerializer,
+    SuperAdminActivityLogsResponseSerializer,
+    OrganizationAdminStatusSerializer,
+    OrganizationStatusSerializer,
+)
 
 from rest_framework.exceptions import ValidationError
 
@@ -412,7 +420,6 @@ class OrganizationDetailView(APIView):
             status=status.HTTP_200_OK,
         )
 
-
 class OrganizationStatusView(APIView):
     """
     Activate or deactivate an organization.
@@ -432,11 +439,11 @@ class OrganizationStatusView(APIView):
         # 2. Update organization status.
         try:
             organization = update_organization_status(
-            organization_id=organization_id,
-            is_active=serializer.validated_data["is_active"],
-            actor_user_id=request.user.id,
-            actor_role=request.user.role,
-        )
+                organization_id=organization_id,
+                is_active=serializer.validated_data["is_active"],
+                actor_user_id=request.user.id,
+                actor_role=request.user.role,
+            )
 
         except DatabaseError:
             logger.exception(
@@ -466,7 +473,6 @@ class OrganizationStatusView(APIView):
             },
             status=status.HTTP_200_OK,
         )
-
 
 class OrganizationAdminStatusView(APIView):
     """
