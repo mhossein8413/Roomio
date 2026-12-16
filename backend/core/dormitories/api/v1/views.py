@@ -1,16 +1,21 @@
 import logging
-
 from django.db import DatabaseError
-
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-
 from tenants.permissions import IsOrganizationAdmin
 from dormitories.services import create_block , get_organization_blocks , create_room , create_bed, get_room_beds
-
-from .serializers import BlockCreateSerializer, RoomCreateSerializer, BedCreateSerializer
+from .serializers import BlockCreateSerializer, RoomCreateSerializer, BedCreateSerializer, StudentRoomListQuerySerializer
 from rest_framework.exceptions import NotFound
+from students.permissions import IsStudent
+from dormitories.services import (
+    get_student_rooms,
+    get_student_room_detail,
+    create_block,
+    get_organization_blocks,
+    create_room,
+    create_bed,get_room_beds
+)
 
 logger = logging.getLogger(__name__)
 
@@ -192,3 +197,102 @@ class BedCreateView(APIView):
                 {"detail": "خطایی در دریافت لیست تخت‌ها رخ داد."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+class StudentRoomListView(APIView):
+    """
+    List and filter rooms for the authenticated student.
+    """
+
+    permission_classes = [IsStudent]
+
+    def get(self, request):
+
+        serializer = StudentRoomListQuerySerializer(
+            data=request.query_params
+        )
+        serializer.is_valid(raise_exception=True)
+
+        filters = serializer.validated_data
+
+        try:
+            result = get_student_rooms(
+                user_id=request.user.id,
+                filters=filters,
+                page=filters["page"],
+                page_size=filters["page_size"],
+            )
+
+        except DatabaseError:
+            logger.exception(
+                "Database error while retrieving student rooms."
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت فهرست اتاق‌ها.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "فهرست اتاق‌ها با موفقیت دریافت شد.",
+                "code": "student_rooms_retrieved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class StudentRoomDetailView(APIView):
+    """
+    Retrieve details of one room for the authenticated student.
+    """
+
+    permission_classes = [IsStudent]
+
+    def get(self, request, room_id):
+
+        try:
+            result = get_student_room_detail(
+                user_id=request.user.id,
+                room_id=room_id,
+            )
+
+        except NotFound as exc:
+            return Response(
+                {
+                    "success": False,
+                    "message": str(exc.detail),
+                    "code": "room_not_found",
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        except DatabaseError:
+            logger.exception(
+                "Database error while retrieving student room detail."
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت جزئیات اتاق.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "جزئیات اتاق با موفقیت دریافت شد.",
+                "code": "student_room_retrieved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
