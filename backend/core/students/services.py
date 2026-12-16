@@ -1,14 +1,53 @@
-
+import json
 from django.contrib.auth.hashers import make_password
 from django.db import connection, transaction, IntegrityError
 
 from rest_framework.exceptions import (
     PermissionDenied,
     ValidationError,
+    NotFound,
 )
 
 from accounts.security import hash_national_id, normalize_national_id
 
+PROFILE_FIELDS = (
+    "major",
+    "degree",
+    "entry_year",
+    "gender",
+    "description",
+    "father_name",
+    "birth_date",
+    "sibling_count",
+    "profile_image",
+)
+
+LIFESTYLE_FIELDS = (
+    "sleep_schedule",
+    "cleanliness_sensitivity",
+    "noise_tolerance",
+    "study_habits",
+    "social_level",
+    "guest_policy",
+    "smoking_habit",
+    "sensitivities",
+    "interests",
+)
+
+REQUIRED_PROFILE_FIELDS = (
+    "major",
+    "degree",
+    "entry_year",
+)
+
+REQUIRED_LIFESTYLE_FIELDS = (
+    "sleep_schedule",
+    "cleanliness_sensitivity",
+    "noise_tolerance",
+    "study_habits",
+    "social_level",
+    "smoking_habit",
+)
 
 def _row_to_dict(cursor, row):
     columns = [column[0] for column in cursor.description]
@@ -379,3 +418,409 @@ def get_organization_students(
         ),
         "students": students,
     }
+
+def _ensure_student_account(cursor, user_id, lock=False):
+    """
+    Ensure that the account belongs to an active student
+    with a verified registry record.
+    """
+
+    lock_clause = "FOR UPDATE" if lock else ""
+
+    cursor.execute(
+        f"""
+        SELECT id
+        FROM public.users
+        WHERE id = %s
+          AND role = 'STUDENT'
+          AND is_active = TRUE
+        {lock_clause}
+        """,
+        [user_id],
+    )
+
+    if cursor.fetchone() is None:
+        raise PermissionDenied(
+            "این عملیات فقط برای حساب فعال دانشجویی امکان‌پذیر است."
+        )
+
+    cursor.execute(
+        """
+        SELECT EXISTS (
+            SELECT 1
+            FROM public.student_registry
+            WHERE user_id = %s
+              AND verification_status = 'VERIFIED'
+        )
+        """,
+        [user_id],
+    )
+
+    if not cursor.fetchone()[0]:
+        raise NotFound(
+            "رکورد تأییدشده‌ای برای این دانشجو پیدا نشد."
+        )
+
+
+def _get_profile_completion(profile, lifestyle):
+    """
+    Calculate profile completion using required database fields.
+    The client cannot determine or override this status.
+    """
+
+    missing_fields = []
+
+    for field in REQUIRED_PROFILE_FIELDS:
+        value = profile.get(field)
+
+        if value is None or (
+            isinstance(value, str) and not value.strip()
+        ):
+            missing_fields.append(f"profile.{field}")
+
+    for field in REQUIRED_LIFESTYLE_FIELDS:
+        value = lifestyle.get(field)
+
+        if value is None or (
+            isinstance(value, str) and not value.strip()
+        ):
+            missing_fields.append(f"lifestyle.{field}")
+
+    return {
+        "is_completed": len(missing_fields) == 0,
+        "missing_fields": missing_fields,
+    }
+
+
+def get_student_profile(*, user_id):
+    """
+    Retrieve the authenticated student's profile.
+    Uses raw SQL without Django ORM.
+    """
+
+    with connection.cursor() as cursor:
+
+        # 1. Verify student account.
+        _ensure_student_account(
+            cursor=cursor,
+            user_id=user_id,
+        )
+
+        # 2. Retrieve account, registry and profile information.
+        cursor.execute(
+            """
+            SELECT
+                u.id AS user_id,
+                u.first_name,
+                u.last_name,
+                u.email,
+
+                sr.student_number,
+                sr.phone_number,
+
+                sp.id AS student_profile_id,
+                sp.major,
+                sp.degree,
+                sp.entry_year,
+                sp.gender,
+                sp.description,
+                sp.father_name,
+                sp.birth_date,
+                sp.sibling_count,
+                sp.profile_image,
+
+                lp.id AS lifestyle_profile_id,
+                lp.sleep_schedule,
+                lp.cleanliness_sensitivity,
+                lp.noise_tolerance,
+                lp.study_habits,
+                lp.social_level,
+                lp.guest_policy,
+                lp.smoking_habit,
+                lp.sensitivities,
+                lp.interests,
+                lp.is_completed AS lifestyle_is_completed,
+                lp.completed_at
+
+            FROM public.users u
+
+            LEFT JOIN LATERAL (
+                SELECT
+                    student_number,
+                    phone_number
+                FROM public.student_registry
+                WHERE user_id = u.id
+                  AND verification_status = 'VERIFIED'
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+            ) sr ON TRUE
+
+            LEFT JOIN public.student_profiles sp
+                ON sp.user_id = u.id
+
+            LEFT JOIN public.lifestyle_profiles lp
+                ON lp.student_profile_id = sp.id
+
+            WHERE u.id = %s
+              AND u.role = 'STUDENT'
+            """,
+            [user_id],
+        )
+
+        row = cursor.fetchone()
+
+        if row is None:
+            raise NotFound(
+                "اطلاعات پروفایل دانشجو پیدا نشد."
+            )
+
+        data = _row_to_dict(cursor, row)
+
+    # 3. Prepare personal profile response.
+    profile = {
+        "first_name": data["first_name"],
+        "last_name": data["last_name"],
+        "email": data["email"],
+        "student_number": data["student_number"],
+        "phone_number": data["phone_number"],
+        "major": data["major"],
+        "degree": data["degree"],
+        "entry_year": data["entry_year"],
+        "gender": data["gender"],
+        "description": data["description"],
+        "father_name": data["father_name"],
+        "birth_date": data["birth_date"],
+        "sibling_count": data["sibling_count"],
+        "profile_image": data["profile_image"],
+    }
+
+    # 4. Prepare lifestyle response.
+    lifestyle = {
+        "sleep_schedule": data["sleep_schedule"],
+        "cleanliness_sensitivity": data["cleanliness_sensitivity"],
+        "noise_tolerance": data["noise_tolerance"],
+        "study_habits": data["study_habits"],
+        "social_level": data["social_level"],
+        "guest_policy": data["guest_policy"],
+        "smoking_habit": data["smoking_habit"],
+        "sensitivities": data["sensitivities"] or [],
+        "interests": data["interests"] or [],
+        "is_completed": bool(data["lifestyle_is_completed"]),
+        "completed_at": data["completed_at"],
+    }
+
+    # 5. Calculate overall completion.
+    completion = _get_profile_completion(
+        profile=profile,
+        lifestyle=lifestyle,
+    )
+
+    return {
+        "student": {
+            "id": data["user_id"],
+        },
+        "profile": profile,
+        "lifestyle": lifestyle,
+        "profile_completion": completion,
+    }
+
+
+def save_student_profile(
+    *,
+    user_id,
+    profile_data=None,
+    lifestyle_data=None,
+):
+    """
+    Create or update student and lifestyle profiles atomically.
+    Automatically calculates profile completion.
+    """
+
+    profile_data = profile_data or {}
+    lifestyle_data = lifestyle_data or {}
+
+    # 1. Reject unsupported fields.
+    invalid_profile_fields = (
+        set(profile_data.keys()) - set(PROFILE_FIELDS)
+    )
+
+    invalid_lifestyle_fields = (
+        set(lifestyle_data.keys()) - set(LIFESTYLE_FIELDS)
+    )
+
+    if invalid_profile_fields or invalid_lifestyle_fields:
+        raise ValidationError({
+            "detail": "فیلدهای ارسالی معتبر نیستند."
+        })
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+
+            # 2. Lock and verify the student account.
+            _ensure_student_account(
+                cursor=cursor,
+                user_id=user_id,
+                lock=True,
+            )
+
+            # 3. Ensure student profile exists.
+            cursor.execute(
+                """
+                INSERT INTO public.student_profiles (user_id)
+                VALUES (%s)
+                ON CONFLICT (user_id) DO NOTHING
+                """,
+                [user_id],
+            )
+
+            cursor.execute(
+                """
+                SELECT *
+                FROM public.student_profiles
+                WHERE user_id = %s
+                FOR UPDATE
+                """,
+                [user_id],
+            )
+
+            profile_row = _row_to_dict(
+                cursor,
+                cursor.fetchone(),
+            )
+
+            profile_id = profile_row["id"]
+
+            # 4. Ensure lifestyle profile exists.
+            cursor.execute(
+                """
+                INSERT INTO public.lifestyle_profiles (
+                    student_profile_id
+                )
+                VALUES (%s)
+                ON CONFLICT (student_profile_id) DO NOTHING
+                """,
+                [profile_id],
+            )
+
+            cursor.execute(
+                """
+                SELECT *
+                FROM public.lifestyle_profiles
+                WHERE student_profile_id = %s
+                FOR UPDATE
+                """,
+                [profile_id],
+            )
+
+            lifestyle_row = _row_to_dict(
+                cursor,
+                cursor.fetchone(),
+            )
+
+            # 5. Merge personal profile values.
+            updated_profile = {
+                field: profile_data.get(
+                    field,
+                    profile_row[field],
+                )
+                for field in PROFILE_FIELDS
+            }
+
+            # 6. Update personal profile.
+            cursor.execute(
+                """
+                UPDATE public.student_profiles
+                SET
+                    major = %s,
+                    degree = %s,
+                    entry_year = %s,
+                    gender = %s,
+                    description = %s,
+                    father_name = %s,
+                    birth_date = %s,
+                    sibling_count = %s,
+                    profile_image = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                [
+                    updated_profile["major"],
+                    updated_profile["degree"],
+                    updated_profile["entry_year"],
+                    updated_profile["gender"],
+                    updated_profile["description"],
+                    updated_profile["father_name"],
+                    updated_profile["birth_date"],
+                    updated_profile["sibling_count"],
+                    updated_profile["profile_image"],
+                    profile_id,
+                ],
+            )
+
+            # 7. Merge lifestyle values.
+            updated_lifestyle = {
+                field: lifestyle_data.get(
+                    field,
+                    lifestyle_row[field],
+                )
+                for field in LIFESTYLE_FIELDS
+            }
+
+            # 8. Calculate completion.
+            completion = _get_profile_completion(
+                profile=updated_profile,
+                lifestyle=updated_lifestyle,
+            )
+
+            is_completed = completion["is_completed"]
+
+            # 9. Update lifestyle profile.
+            cursor.execute(
+                """
+                UPDATE public.lifestyle_profiles
+                SET
+                    sleep_schedule = %s,
+                    cleanliness_sensitivity = %s,
+                    noise_tolerance = %s,
+                    study_habits = %s,
+                    social_level = %s,
+                    guest_policy = %s,
+                    smoking_habit = %s,
+                    sensitivities = %s::jsonb,
+                    interests = %s::jsonb,
+                    is_completed = %s,
+                    completed_at = CASE
+                        WHEN %s = TRUE
+                            THEN COALESCE(
+                                completed_at,
+                                CURRENT_TIMESTAMP
+                            )
+                        ELSE NULL
+                    END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE student_profile_id = %s
+                """,
+                [
+                    updated_lifestyle["sleep_schedule"],
+                    updated_lifestyle["cleanliness_sensitivity"],
+                    updated_lifestyle["noise_tolerance"],
+                    updated_lifestyle["study_habits"],
+                    updated_lifestyle["social_level"],
+                    updated_lifestyle["guest_policy"],
+                    updated_lifestyle["smoking_habit"],
+                    json.dumps(
+                        updated_lifestyle["sensitivities"],
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        updated_lifestyle["interests"],
+                        ensure_ascii=False,
+                    ),
+                    is_completed,
+                    is_completed,
+                    profile_id,
+                ],
+            )
+
+    # 10. Return the final saved profile.
+    return get_student_profile(user_id=user_id)

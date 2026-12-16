@@ -7,9 +7,16 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from tenants.permissions import IsOrganizationAdmin
+from students.permissions import IsStudent
+from .serializers import StudentCreateSerializer, StudentListQuerySerializer , StudentProfileUpdateSerializer
 
-from students.services import create_student , get_organization_students
-from .serializers import StudentCreateSerializer, StudentListQuerySerializer
+from students.permissions import IsStudent
+from students.services import (
+    get_student_profile,
+    save_student_profile,
+    create_student,
+    get_organization_students
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,3 +100,120 @@ class StudentCreateView(APIView):
                 {"detail": "خطا در دریافت فهرست دانشجویان."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+
+class StudentProfileView(APIView):
+    """
+    Retrieve, complete and update the authenticated student's profile.
+    """
+
+    permission_classes = [IsStudent]
+
+    def get(self, request):
+        """
+        Retrieve the current student's profile.
+        """
+
+        try:
+            result = get_student_profile(
+                user_id=request.user.id,
+            )
+
+        except DatabaseError:
+            logger.exception(
+                "Database error while retrieving student profile."
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت پروفایل دانشجو.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "پروفایل دانشجو با موفقیت دریافت شد.",
+                "code": "student_profile_retrieved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def put(self, request):
+        """
+        Complete the required student profile fields.
+        """
+
+        return self._save_profile(
+            request=request,
+            partial=False,
+        )
+
+    def patch(self, request):
+        """
+        Partially update the student profile.
+        """
+
+        return self._save_profile(
+            request=request,
+            partial=True,
+        )
+
+    def _save_profile(self, request, partial):
+        """
+        Validate and persist student profile data.
+        """
+
+        serializer = StudentProfileUpdateSerializer(
+            data=request.data,
+            context={"request": request},
+        )
+
+        serializer.is_valid(raise_exception=True)
+
+        validated_data = serializer.validated_data
+
+        try:
+            result = save_student_profile(
+                user_id=request.user.id,
+                profile_data=validated_data.get(
+                    "profile",
+                    {},
+                ),
+                lifestyle_data=validated_data.get(
+                    "lifestyle",
+                    {},
+                ),
+            )
+
+        except DatabaseError:
+            logger.exception(
+                "Database error while saving student profile."
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در ذخیره اطلاعات پروفایل.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": (
+                    "اطلاعات پروفایل با موفقیت تکمیل شد."
+                    if result["profile_completion"]["is_completed"]
+                    else "اطلاعات پروفایل ذخیره شد؛ هنوز تکمیل نشده است."
+                ),
+                "code": "student_profile_saved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )

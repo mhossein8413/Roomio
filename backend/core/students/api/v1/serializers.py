@@ -62,3 +62,270 @@ class StudentListQuerySerializer(serializers.Serializer):
         min_value=1,
         max_value=100
     )
+
+
+class StudentProfileFieldsSerializer(serializers.Serializer):
+    """
+    Validate student personal and academic profile fields.
+    """
+
+    major = serializers.CharField(
+        required=False,
+        allow_null=True,
+        max_length=150,
+        trim_whitespace=True,
+    )
+
+    degree = serializers.ChoiceField(
+        required=False,
+        allow_null=True,
+        choices=[
+            "ASSOCIATE",
+            "BACHELOR",
+            "MASTER",
+            "DOCTORATE",
+        ],
+    )
+
+    entry_year = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1300,
+        max_value=1500,
+    )
+
+    gender = serializers.ChoiceField(
+        required=False,
+        allow_null=True,
+        choices=[
+            "MALE",
+            "FEMALE",
+            "OTHER",
+            "PREFER_NOT_TO_SAY",
+        ],
+    )
+
+    description = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        max_length=1000,
+    )
+
+    father_name = serializers.CharField(
+        required=False,
+        allow_null=True,
+        max_length=100,
+        trim_whitespace=True,
+    )
+
+    birth_date = serializers.DateField(
+        required=False,
+        allow_null=True,
+    )
+
+    sibling_count = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=0,
+        max_value=32767,
+    )
+
+    profile_image = serializers.CharField(
+        required=False,
+        allow_null=True,
+        max_length=500,
+    )
+
+
+class StudentLifestyleFieldsSerializer(serializers.Serializer):
+    """
+    Validate student lifestyle profile fields.
+    """
+
+    sleep_schedule = serializers.ChoiceField(
+        required=False,
+        allow_null=True,
+        choices=[
+            "EARLY_SLEEPER",
+            "NORMAL",
+            "NIGHT_OWL",
+            "VARIABLE",
+        ],
+    )
+
+    cleanliness_sensitivity = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        max_value=5,
+    )
+
+    noise_tolerance = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        max_value=5,
+    )
+
+    study_habits = serializers.CharField(
+        required=False,
+        allow_null=True,
+        max_length=100,
+        trim_whitespace=True,
+    )
+
+    social_level = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+        max_value=5,
+    )
+
+    guest_policy = serializers.CharField(
+        required=False,
+        allow_null=True,
+        max_length=100,
+        trim_whitespace=True,
+    )
+
+    smoking_habit = serializers.ChoiceField(
+        required=False,
+        allow_null=True,
+        choices=[
+            "NONE",
+            "CIGARETTE",
+            "HOOKAH",
+            "BOTH",
+            "YES",
+            "PREFER_NOT_TO_SAY",
+        ],
+    )
+
+    sensitivities = serializers.ListField(
+        required=False,
+        child=serializers.CharField(
+            max_length=100,
+            trim_whitespace=True,
+        ),
+        max_length=20,
+    )
+
+    interests = serializers.ListField(
+        required=False,
+        child=serializers.CharField(
+            max_length=100,
+            trim_whitespace=True,
+        ),
+        max_length=30,
+    )
+
+
+class StudentProfileUpdateSerializer(serializers.Serializer):
+    """
+    Validate profile completion and partial profile updates.
+    """
+
+    profile = StudentProfileFieldsSerializer(
+        required=False,
+    )
+
+    lifestyle = StudentLifestyleFieldsSerializer(
+        required=False,
+    )
+
+    def validate(self, attrs):
+        if not attrs:
+            raise serializers.ValidationError(
+                "حداقل یک بخش برای ذخیره اطلاعات ارسال کنید."
+            )
+
+        if "profile" in attrs and not attrs["profile"]:
+            raise serializers.ValidationError({
+                "profile": "حداقل یک فیلد از پروفایل را ارسال کنید."
+            })
+
+        if "lifestyle" in attrs and not attrs["lifestyle"]:
+            raise serializers.ValidationError({
+                "lifestyle": "حداقل یک فیلد از سبک زندگی را ارسال کنید."
+            })
+
+        # PUT must contain all mandatory profile fields.
+        request = self.context.get("request")
+
+        if request and request.method == "PUT":
+            required_profile_fields = {
+                "major",
+                "degree",
+                "entry_year",
+            }
+
+            required_lifestyle_fields = {
+                "sleep_schedule",
+                "cleanliness_sensitivity",
+                "noise_tolerance",
+                "study_habits",
+                "social_level",
+                "smoking_habit",
+            }
+
+            profile_data = attrs.get("profile", {})
+            lifestyle_data = attrs.get("lifestyle", {})
+
+            missing_profile = (
+                required_profile_fields - set(profile_data.keys())
+            )
+
+            missing_lifestyle = (
+                required_lifestyle_fields - set(lifestyle_data.keys())
+            )
+            invalid_profile = [
+                field
+                for field in required_profile_fields
+                if (
+                    profile_data.get(field) is None
+                    or (
+                        isinstance(profile_data.get(field), str)
+                        and not profile_data[field].strip()
+                    )
+                )
+            ]
+
+            invalid_lifestyle = [
+                field
+                for field in required_lifestyle_fields
+                if (
+                    lifestyle_data.get(field) is None
+                    or (
+                        isinstance(lifestyle_data.get(field), str)
+                        and not lifestyle_data[field].strip()
+                    )
+                )
+            ]
+
+            if invalid_profile:
+                errors["profile"] = {
+                    "invalid_fields": invalid_profile
+                }
+
+            if invalid_lifestyle:
+                errors["lifestyle"] = {
+                    "invalid_fields": invalid_lifestyle
+                }
+
+            errors = {}
+
+            if missing_profile:
+                errors["profile"] = {
+                    "missing_fields": sorted(missing_profile)
+                }
+
+            if missing_lifestyle:
+                errors["lifestyle"] = {
+                    "missing_fields": sorted(missing_lifestyle)
+                }
+
+            if errors:
+                raise serializers.ValidationError(errors)
+
+        return attrs
