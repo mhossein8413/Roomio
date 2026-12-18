@@ -1443,3 +1443,1092 @@ def review_relocation_request(
         }:
             raise ValidationError("در بازهٔ انتخاب‌شده تداخل در رزرو تخت یا اقامت دانشجو وجود دارد.") from exc
         raise
+
+def create_room_review(*, user_id, data):
+    """Create a pending room review for the authenticated student's current stay.
+
+    The reservation is resolved from the authenticated user; the client cannot
+    submit another student's reservation_id. Each reservation can have only
+    one room review (enforced both here and by uq_room_reviews_reservation).
+    """
+
+    rating = data["rating"]
+    comment = (data.get("comment") or "").strip()
+    if not comment:
+        raise ValidationError({"comment": "متن نظر اتاق الزامی است."})
+
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                # Lock the student's profile first, matching the project's
+                # profile -> reservation lock order in other services.
+                cursor.execute(
+                    """
+                    SELECT sp.id
+                    FROM public.student_profiles sp
+                    JOIN public.users u ON u.id = sp.user_id
+                    WHERE sp.user_id = %s
+                      AND u.role = 'STUDENT'
+                      AND u.is_active = TRUE
+                    FOR UPDATE OF sp
+                    """,
+                    [user_id],
+                )
+                profile_row = cursor.fetchone()
+                if profile_row is None:
+                    raise PermissionDenied(
+                        "پروفایل فعال دانشجویی برای این حساب پیدا نشد."
+                    )
+
+                student_profile_id = profile_row[0]
+
+                # The review form on the current-room page applies to the
+                # student's currently active, approved accommodation.
+                cursor.execute(
+                    """
+                    SELECT
+                        br.id AS reservation_id,
+                        br.start_date,
+                        br.end_date,
+                        bd.id AS bed_id,
+                        bd.bed_number,
+                        r.id AS room_id,
+                        r.room_number,
+                        r.floor_number,
+                        b.id AS block_id,
+                        b.name AS building,
+                        b.organization_id,
+                        bd.is_active AS bed_is_active,
+                        r.is_active AS room_is_active,
+                        b.is_active AS block_is_active,
+                        o.is_active AS organization_is_active
+                    FROM public.bed_reservations br
+                    JOIN public.beds bd ON bd.id = br.bed_id
+                    JOIN public.rooms r ON r.id = bd.room_id
+                    JOIN public.blocks b ON b.id = r.block_id
+                    JOIN public.organizations o ON o.id = b.organization_id
+                    WHERE br.student_profile_id = %s
+                      AND br.status = 'APPROVED'
+                      AND br.start_date <= CURRENT_DATE
+                      AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+                    ORDER BY br.start_date DESC, br.id DESC
+                    LIMIT 1
+                    FOR UPDATE OF br
+                    """,
+                    [student_profile_id],
+                )
+                reservation_row = cursor.fetchone()
+                if reservation_row is None:
+                    raise ValidationError(
+                        "برای ثبت نظر اتاق، باید در حال حاضر رزرو تأییدشده و فعالی داشته باشید."
+                    )
+
+                reservation = _row_to_dict(cursor, reservation_row)
+                if not all(
+                    (
+                        reservation["bed_is_active"],
+                        reservation["room_is_active"],
+                        reservation["block_is_active"],
+                        reservation["organization_is_active"],
+                    )
+                ):
+                    raise ValidationError(
+                        "اتاق یا مجموعهٔ محل اقامت شما در حال حاضر فعال نیست."
+                    )
+
+                # Avoid a duplicate before attempting INSERT; the unique
+                # constraint remains the final concurrency-safe protection.
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM public.room_reviews
+                    WHERE reservation_id = %s
+                    LIMIT 1
+                    """,
+                    [reservation["reservation_id"]],
+                )
+                if cursor.fetchone() is not None:
+                    raise ValidationError(
+                        {"review": "برای این دورهٔ اقامت قبلاً نظر ثبت کرده‌اید."}
+                    )
+
+                cursor.execute(
+                    """
+                    INSERT INTO public.room_reviews (
+                        reservation_id,
+                        rating,
+                        comment,
+                        status
+                    )
+                    VALUES (%s, %s, %s, 'PENDING')
+                    RETURNING
+                        id,
+                        reservation_id,
+                        rating,
+                        comment,
+                        status,
+                        reviewed_by,
+                        reviewed_at,
+                        moderation_note,
+                        created_at,
+                        updated_at
+                    """,
+                    [reservation["reservation_id"], rating, comment],
+                )
+                review = _row_to_dict(cursor, cursor.fetchone())
+
+                review["room"] = {
+                    "room_id": reservation["room_id"],
+                    "room_number": reservation["room_number"],
+                    "floor_number": reservation["floor_number"],
+                    "bed_id": reservation["bed_id"],
+                    "bed_number": reservation["bed_number"],
+                    "block_id": reservation["block_id"],
+                    "building": reservation["building"],
+                    "organization_id": reservation["organization_id"],
+                }
+                return review
+
+    except IntegrityError as exc:
+        cause = getattr(exc, "__cause__", None)
+        constraint_name = getattr(
+            getattr(cause, "diag", None),
+            "constraint_name",
+            None,
+        )
+        if constraint_name == "uq_room_reviews_reservation":
+            raise ValidationError(
+                {"review": "برای این دورهٔ اقامت قبلاً نظر ثبت کرده‌اید."}
+            ) from exc
+        raise
+        
+def create_student_review(*, user_id, data):
+    """Create a moderated review from one student to a current/former roommate.
+
+    The client supplies the target student's user ID, not reservation IDs.
+    Reservation ownership and shared-room stay are resolved server-side.
+    """
+    target_student_id = data["target_student_id"]
+    rating = data["rating"]
+    comment = (data.get("comment") or "").strip()
+
+    if target_student_id == user_id:
+        raise ValidationError({"target_student_id": "نمی‌توانید برای خودتان نظر ثبت کنید."})
+
+    if not comment:
+        raise ValidationError({"comment": "متن نظر الزامی است."})
+
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                # Resolve a pair of reservations for two different students
+                # whose approved/completed stays overlapped in the same room.
+                cursor.execute(
+                    """
+                    SELECT
+                        reviewer.id AS reviewer_reservation_id,
+                        reviewer.student_profile_id AS reviewer_profile_id,
+                        reviewed.id AS reviewed_reservation_id,
+                        reviewed.student_profile_id AS reviewed_profile_id,
+                        room.id AS room_id
+                    FROM public.bed_reservations reviewer
+                    JOIN public.student_profiles reviewer_profile
+                        ON reviewer_profile.id = reviewer.student_profile_id
+                    JOIN public.users reviewer_user
+                        ON reviewer_user.id = reviewer_profile.user_id
+                    JOIN public.beds reviewer_bed
+                        ON reviewer_bed.id = reviewer.bed_id
+                    JOIN public.rooms room
+                        ON room.id = reviewer_bed.room_id
+                    JOIN public.bed_reservations reviewed
+                        ON reviewed.id <> reviewer.id
+                       AND reviewed.status IN ('APPROVED', 'COMPLETED')
+                    JOIN public.student_profiles reviewed_profile
+                        ON reviewed_profile.id = reviewed.student_profile_id
+                    JOIN public.users reviewed_user
+                        ON reviewed_user.id = reviewed_profile.user_id
+                    JOIN public.beds reviewed_bed
+                        ON reviewed_bed.id = reviewed.bed_id
+                       AND reviewed_bed.room_id = room.id
+                    WHERE reviewer_user.id = %s
+                      AND reviewer_user.role = 'STUDENT'
+                      AND reviewer.status IN ('APPROVED', 'COMPLETED')
+                      AND reviewer.start_date <= CURRENT_DATE
+                      AND reviewed_user.id = %s
+                      AND reviewed_user.role = 'STUDENT'
+                      AND reviewed_user.is_active = TRUE
+                      AND reviewed.start_date <= CURRENT_DATE
+                      AND daterange(reviewer.start_date, reviewer.end_date, '[)')
+                          && daterange(reviewed.start_date, reviewed.end_date, '[)')
+                    ORDER BY
+                        GREATEST(reviewer.start_date, reviewed.start_date) DESC,
+                        reviewer.id DESC,
+                        reviewed.id DESC
+                    LIMIT 1
+                    """,
+                    [user_id, target_student_id],
+                )
+                pair = cursor.fetchone()
+
+                if pair is None:
+                    raise ValidationError({
+                        "target_student_id": (
+                            "برای این دانشجو اقامت مشترک تأییدشده‌ای در یک اتاق پیدا نشد. "
+                            "ثبت نظر فقط برای هم‌اتاقی فعلی یا سابق امکان‌پذیر است."
+                        )
+                    })
+
+                reviewer_reservation_id, reviewer_profile_id, reviewed_reservation_id, reviewed_profile_id, room_id = pair
+
+                # Lock profiles first, then reservations, using a stable order.
+                profile_ids = sorted({reviewer_profile_id, reviewed_profile_id})
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM public.student_profiles
+                    WHERE id = ANY(%s)
+                    ORDER BY id
+                    FOR UPDATE
+                    """,
+                    [profile_ids],
+                )
+                locked_profiles = {row[0] for row in cursor.fetchall()}
+                if locked_profiles != set(profile_ids):
+                    raise ValidationError("اطلاعات یکی از دانشجویان تغییر کرده است؛ دوباره تلاش کنید.")
+
+                reservation_ids = sorted({reviewer_reservation_id, reviewed_reservation_id})
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM public.bed_reservations
+                    WHERE id = ANY(%s)
+                    ORDER BY id
+                    FOR UPDATE
+                    """,
+                    [reservation_ids],
+                )
+                locked_reservations = {row[0] for row in cursor.fetchall()}
+                if locked_reservations != set(reservation_ids):
+                    raise ValidationError("یکی از رزروهای اقامت دیگر موجود نیست؛ دوباره تلاش کنید.")
+
+                # Revalidate ownership, room membership and overlapping stays
+                # after acquiring locks so a concurrent relocation cannot
+                # invalidate the pair between lookup and insert.
+                cursor.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM public.bed_reservations reviewer
+                        JOIN public.student_profiles reviewer_profile
+                            ON reviewer_profile.id = reviewer.student_profile_id
+                        JOIN public.users reviewer_user
+                            ON reviewer_user.id = reviewer_profile.user_id
+                        JOIN public.beds reviewer_bed
+                            ON reviewer_bed.id = reviewer.bed_id
+                        JOIN public.rooms room
+                            ON room.id = reviewer_bed.room_id
+                        JOIN public.bed_reservations reviewed
+                            ON reviewed.id = %s
+                           AND reviewed.id <> reviewer.id
+                        JOIN public.student_profiles reviewed_profile
+                            ON reviewed_profile.id = reviewed.student_profile_id
+                        JOIN public.users reviewed_user
+                            ON reviewed_user.id = reviewed_profile.user_id
+                        JOIN public.beds reviewed_bed
+                            ON reviewed_bed.id = reviewed.bed_id
+                           AND reviewed_bed.room_id = room.id
+                        WHERE reviewer.id = %s
+                          AND reviewer_profile.id = %s
+                          AND reviewer_user.id = %s
+                          AND reviewer.status IN ('APPROVED', 'COMPLETED')
+                          AND reviewed_profile.id = %s
+                          AND reviewed_user.id = %s
+                          AND reviewed_user.is_active = TRUE
+                          AND reviewed.start_date <= CURRENT_DATE
+                          AND reviewed.status IN ('APPROVED', 'COMPLETED')
+                          AND daterange(reviewer.start_date, reviewer.end_date, '[)')
+                              && daterange(reviewed.start_date, reviewed.end_date, '[)')
+                    )
+                    """,
+                    [
+                        reviewed_reservation_id,
+                        reviewer_reservation_id,
+                        reviewer_profile_id,
+                        user_id,
+                        reviewed_profile_id,
+                        target_student_id,
+                    ],
+                )
+                if not cursor.fetchone()[0]:
+                    raise ValidationError("اقامت مشترک این دو دانشجو تغییر کرده است؛ امکان ثبت نظر وجود ندارد.")
+
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM public.student_reviews
+                    WHERE reviewer_reservation_id = %s
+                      AND reviewed_reservation_id = %s
+                    LIMIT 1
+                    """,
+                    [reviewer_reservation_id, reviewed_reservation_id],
+                )
+                if cursor.fetchone():
+                    raise ValidationError("برای این هم‌اتاقی و این دورهٔ اقامت قبلاً نظر ثبت کرده‌اید.")
+
+                cursor.execute(
+                    """
+                    INSERT INTO public.student_reviews (
+                        reviewer_reservation_id,
+                        reviewed_reservation_id,
+                        rating,
+                        comment,
+                        status
+                    )
+                    VALUES (%s, %s, %s, %s, 'PENDING')
+                    RETURNING
+                        id,
+                        reviewer_reservation_id,
+                        reviewed_reservation_id,
+                        rating,
+                        comment,
+                        status,
+                        reviewed_by,
+                        reviewed_at,
+                        moderation_note,
+                        created_at,
+                        updated_at
+                    """,
+                    [reviewer_reservation_id, reviewed_reservation_id, rating, comment],
+                )
+                review = _row_to_dict(cursor, cursor.fetchone())
+
+                # Return the two students and the shared room for the client.
+                cursor.execute(
+                    """
+                    SELECT
+                        room.id AS room_id,
+                        room.room_number,
+                        room.floor_number,
+                        block.id AS block_id,
+                        block.name AS building,
+                        reviewer_user.id AS reviewer_user_id,
+                        reviewer_user.first_name AS reviewer_first_name,
+                        reviewer_user.last_name AS reviewer_last_name,
+                        reviewed_user.id AS reviewed_user_id,
+                        reviewed_user.first_name AS reviewed_first_name,
+                        reviewed_user.last_name AS reviewed_last_name
+                    FROM public.bed_reservations reviewer
+                    JOIN public.student_profiles reviewer_profile
+                        ON reviewer_profile.id = reviewer.student_profile_id
+                    JOIN public.users reviewer_user
+                        ON reviewer_user.id = reviewer_profile.user_id
+                    JOIN public.beds reviewer_bed
+                        ON reviewer_bed.id = reviewer.bed_id
+                    JOIN public.rooms room
+                        ON room.id = reviewer_bed.room_id
+                    JOIN public.blocks block
+                        ON block.id = room.block_id
+                    JOIN public.bed_reservations reviewed
+                        ON reviewed.id = %s
+                    JOIN public.student_profiles reviewed_profile
+                        ON reviewed_profile.id = reviewed.student_profile_id
+                    JOIN public.users reviewed_user
+                        ON reviewed_user.id = reviewed_profile.user_id
+                    WHERE reviewer.id = %s
+                    """,
+                    [reviewed_reservation_id, reviewer_reservation_id],
+                )
+                context = _row_to_dict(cursor, cursor.fetchone())
+
+                review["reviewer"] = {
+                    "user_id": context["reviewer_user_id"],
+                    "first_name": context["reviewer_first_name"],
+                    "last_name": context["reviewer_last_name"],
+                }
+                review["reviewed_student"] = {
+                    "user_id": context["reviewed_user_id"],
+                    "first_name": context["reviewed_first_name"],
+                    "last_name": context["reviewed_last_name"],
+                }
+                review["room"] = {
+                    "room_id": context["room_id"],
+                    "room_number": context["room_number"],
+                    "floor_number": context["floor_number"],
+                    "block_id": context["block_id"],
+                    "building": context["building"],
+                }
+                return review
+
+    except IntegrityError as exc:
+        cause = getattr(exc, "__cause__", None)
+        constraint_name = getattr(getattr(cause, "diag", None), "constraint_name", None)
+        if constraint_name == "uq_student_reviews_reservation_pair":
+            raise ValidationError("برای این هم‌اتاقی و این دورهٔ اقامت قبلاً نظر ثبت کرده‌اید.") from exc
+        raise
+    
+def _review_rows_cte_sql():
+    """Shared, organization-scoped projection for room and student reviews."""
+    return """
+        WITH review_rows AS (
+            SELECT
+                rr.id,
+                'ROOM'::varchar AS review_type,
+                rr.rating,
+                rr.comment,
+                rr.status,
+                rr.reviewed_by,
+                rr.reviewed_at,
+                rr.moderation_note,
+                rr.created_at,
+                reviewer.id AS student_user_id,
+                reviewer.first_name AS student_first_name,
+                reviewer.last_name AS student_last_name,
+                reviewer_registry.student_number AS student_number,
+                NULL::bigint AS target_student_user_id,
+                NULL::varchar AS target_student_first_name,
+                NULL::varchar AS target_student_last_name,
+                NULL::varchar AS target_student_number,
+                r.id AS room_id,
+                r.room_number,
+                r.floor_number,
+                b.id AS block_id,
+                b.name AS building_name,
+                b.organization_id
+            FROM public.room_reviews rr
+            JOIN public.bed_reservations br
+                ON br.id = rr.reservation_id
+            JOIN public.student_profiles sp
+                ON sp.id = br.student_profile_id
+            JOIN public.users reviewer
+                ON reviewer.id = sp.user_id
+            JOIN public.beds bd
+                ON bd.id = br.bed_id
+            JOIN public.rooms r
+                ON r.id = bd.room_id
+            JOIN public.blocks b
+                ON b.id = r.block_id
+            LEFT JOIN LATERAL (
+                SELECT sr.student_number
+                FROM public.student_registry sr
+                WHERE sr.user_id = reviewer.id
+                  AND sr.organization_id = b.organization_id
+                ORDER BY sr.created_at DESC, sr.id DESC
+                LIMIT 1
+            ) reviewer_registry ON TRUE
+
+            UNION ALL
+
+            SELECT
+                srw.id,
+                'STUDENT'::varchar AS review_type,
+                srw.rating,
+                srw.comment,
+                srw.status,
+                srw.reviewed_by,
+                srw.reviewed_at,
+                srw.moderation_note,
+                srw.created_at,
+                reviewer.id AS student_user_id,
+                reviewer.first_name AS student_first_name,
+                reviewer.last_name AS student_last_name,
+                reviewer_registry.student_number AS student_number,
+                reviewed.id AS target_student_user_id,
+                reviewed.first_name AS target_student_first_name,
+                reviewed.last_name AS target_student_last_name,
+                reviewed_registry.student_number AS target_student_number,
+                r.id AS room_id,
+                r.room_number,
+                r.floor_number,
+                b.id AS block_id,
+                b.name AS building_name,
+                b.organization_id
+            FROM public.student_reviews srw
+            JOIN public.bed_reservations reviewer_br
+                ON reviewer_br.id = srw.reviewer_reservation_id
+            JOIN public.student_profiles reviewer_sp
+                ON reviewer_sp.id = reviewer_br.student_profile_id
+            JOIN public.users reviewer
+                ON reviewer.id = reviewer_sp.user_id
+            JOIN public.bed_reservations reviewed_br
+                ON reviewed_br.id = srw.reviewed_reservation_id
+            JOIN public.student_profiles reviewed_sp
+                ON reviewed_sp.id = reviewed_br.student_profile_id
+            JOIN public.users reviewed
+                ON reviewed.id = reviewed_sp.user_id
+            JOIN public.beds bd
+                ON bd.id = reviewer_br.bed_id
+            JOIN public.rooms r
+                ON r.id = bd.room_id
+            JOIN public.blocks b
+                ON b.id = r.block_id
+            LEFT JOIN LATERAL (
+                SELECT registry.student_number
+                FROM public.student_registry registry
+                WHERE registry.user_id = reviewer.id
+                  AND registry.organization_id = b.organization_id
+                ORDER BY registry.created_at DESC, registry.id DESC
+                LIMIT 1
+            ) reviewer_registry ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT registry.student_number
+                FROM public.student_registry registry
+                WHERE registry.user_id = reviewed.id
+                  AND registry.organization_id = b.organization_id
+                ORDER BY registry.created_at DESC, registry.id DESC
+                LIMIT 1
+            ) reviewed_registry ON TRUE
+        )
+    """
+
+
+def get_organization_reviews(
+    *,
+    organization_id,
+    review_type="ALL",
+    status_filter="ALL",
+    rating=None,
+    search="",
+    page=1,
+    page_size=20,
+):
+    """Return paginated room and student reviews for one organization."""
+    review_type = (review_type or "ALL").upper()
+    status_filter = (status_filter or "ALL").upper()
+    allowed_types = {"ALL", "ROOM", "STUDENT"}
+    allowed_statuses = {"ALL", "PENDING", "PUBLISHED", "HIDDEN"}
+
+    if review_type not in allowed_types:
+        raise ValidationError({"type": "نوع نظر معتبر نیست."})
+    if status_filter not in allowed_statuses:
+        raise ValidationError({"status": "وضعیت نظر معتبر نیست."})
+    if page < 1:
+        raise ValidationError({"page": "شماره صفحه باید حداقل ۱ باشد."})
+    if not 1 <= page_size <= 100:
+        raise ValidationError({"page_size": "اندازه صفحه باید بین ۱ تا ۱۰۰ باشد."})
+    if rating is not None and rating not in (1, 2, 3, 4, 5):
+        raise ValidationError({"rating": "امتیاز باید بین ۱ تا ۵ باشد."})
+
+    conditions = ["organization_id = %s"]
+    params = [organization_id]
+    if review_type != "ALL":
+        conditions.append("review_type = %s")
+        params.append(review_type)
+    if status_filter != "ALL":
+        conditions.append("status = %s")
+        params.append(status_filter)
+    if rating is not None:
+        conditions.append("rating = %s")
+        params.append(rating)
+    search = (search or "").strip()
+    if search:
+        conditions.append(
+            """(
+                CONCAT_WS(' ', student_first_name, student_last_name) ILIKE %s
+                OR COALESCE(student_number, '') ILIKE %s
+                OR COALESCE(room_number, '') ILIKE %s
+                OR COALESCE(building_name, '') ILIKE %s
+                OR CONCAT_WS(' ', target_student_first_name, target_student_last_name) ILIKE %s
+                OR COALESCE(target_student_number, '') ILIKE %s
+            )"""
+        )
+        pattern = f"%{search}%"
+        params.extend([pattern] * 6)
+
+    where_sql = " WHERE " + " AND ".join(conditions)
+    offset = (page - 1) * page_size
+    cte_sql = _review_rows_cte_sql()
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            cte_sql + " SELECT COUNT(*) FROM review_rows " + where_sql,
+            params,
+        )
+        total_count = cursor.fetchone()[0]
+
+        cursor.execute(
+            cte_sql + """
+                SELECT
+                    id,
+                    review_type,
+                    rating,
+                    comment,
+                    status,
+                    reviewed_by,
+                    reviewed_at,
+                    moderation_note,
+                    created_at,
+                    student_user_id,
+                    student_first_name,
+                    student_last_name,
+                    student_number,
+                    target_student_user_id,
+                    target_student_first_name,
+                    target_student_last_name,
+                    target_student_number,
+                    room_id,
+                    room_number,
+                    floor_number,
+                    block_id,
+                    building_name
+                FROM review_rows
+            """ + where_sql + """
+                ORDER BY created_at DESC, id DESC, review_type
+                LIMIT %s OFFSET %s
+            """,
+            [*params, page_size, offset],
+        )
+        columns = [column[0] for column in cursor.description]
+        reviews = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+    total_pages = (total_count + page_size - 1) // page_size
+    return {
+        "count": total_count,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "next_page": page + 1 if page < total_pages else None,
+        "previous_page": page - 1 if page > 1 else None,
+        "reviews": reviews,
+    }
+
+
+def update_review_moderation(
+    *,
+    organization_id,
+    review_type,
+    review_id,
+    status,
+    actor_user_id,
+    moderation_note=None,
+):
+    """Publish, hide, or return a review to pending within the admin's org."""
+    review_type = (review_type or "").upper()
+    status = (status or "").upper()
+    table_by_type = {"ROOM": "room_reviews", "STUDENT": "student_reviews"}
+    table_name = table_by_type.get(review_type)
+    if table_name is None:
+        raise ValidationError({"type": "نوع نظر معتبر نیست."})
+    if status not in {"PENDING", "PUBLISHED", "HIDDEN"}:
+        raise ValidationError({"status": "وضعیت انتشار معتبر نیست."})
+
+    note = (moderation_note or "").strip() or None
+    if status == "PENDING":
+        reviewer_id = None
+        reviewed_at_sql = "NULL"
+        note = None
+    else:
+        reviewer_id = actor_user_id
+        reviewed_at_sql = "CURRENT_TIMESTAMP"
+
+    if review_type == "ROOM":
+        scope_sql = """
+            SELECT review.id
+            FROM public.room_reviews review
+            JOIN public.bed_reservations br ON br.id = review.reservation_id
+            JOIN public.beds bd ON bd.id = br.bed_id
+            JOIN public.rooms r ON r.id = bd.room_id
+            JOIN public.blocks b ON b.id = r.block_id
+            WHERE review.id = %s AND b.organization_id = %s
+            FOR UPDATE OF review
+        """
+    else:
+        scope_sql = """
+            SELECT review.id
+            FROM public.student_reviews review
+            JOIN public.bed_reservations br ON br.id = review.reviewer_reservation_id
+            JOIN public.beds bd ON bd.id = br.bed_id
+            JOIN public.rooms r ON r.id = bd.room_id
+            JOIN public.blocks b ON b.id = r.block_id
+            WHERE review.id = %s AND b.organization_id = %s
+            FOR UPDATE OF review
+        """
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute(scope_sql, [review_id, organization_id])
+            if cursor.fetchone() is None:
+                raise NotFound("نظر موردنظر در این مجموعه پیدا نشد.")
+
+            cursor.execute(
+                f"""
+                    UPDATE public.{table_name}
+                    SET
+                        status = %s,
+                        reviewed_by = %s,
+                        reviewed_at = {reviewed_at_sql},
+                        moderation_note = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s
+                """,
+                [status, reviewer_id, note, review_id],
+            )
+
+    result = get_organization_reviews(
+        organization_id=organization_id,
+        review_type=review_type,
+        status_filter="ALL",
+        page=1,
+        page_size=100,
+    )
+    review = next((item for item in result["reviews"] if item["id"] == review_id), None)
+    if review is None:
+        # The review may be outside the first page after an update; fetch it directly.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                _review_rows_cte_sql() + """
+                    SELECT * FROM review_rows
+                    WHERE organization_id = %s
+                      AND review_type = %s
+                      AND id = %s
+                """,
+                [organization_id, review_type, review_id],
+            )
+            row = cursor.fetchone()
+            if row is not None:
+                review = dict(zip([column[0] for column in cursor.description], row))
+    return review
+
+from django.db import connection
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+
+
+def _get_active_student_organization(cursor, user_id):
+    """Resolve the authenticated student's verified active organization."""
+    cursor.execute(
+        """
+        SELECT sr.organization_id
+        FROM public.student_registry sr
+        JOIN public.organizations o
+            ON o.id = sr.organization_id
+           AND o.is_active = TRUE
+        JOIN public.users u
+            ON u.id = sr.user_id
+           AND u.role = 'STUDENT'
+           AND u.is_active = TRUE
+        WHERE sr.user_id = %s
+          AND sr.verification_status = 'VERIFIED'
+          AND sr.claimed_at IS NOT NULL
+        ORDER BY sr.claimed_at DESC, sr.id DESC
+        LIMIT 1
+        """,
+        [user_id],
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise PermissionDenied("به اطلاعات نظرات این مجموعه دسترسی ندارید.")
+    return row[0]
+
+
+def _validate_review_pagination(page, page_size):
+    if page < 1:
+        raise ValidationError({"page": "شماره صفحه باید حداقل ۱ باشد."})
+    if not 1 <= page_size <= 100:
+        raise ValidationError({"page_size": "تعداد نتایج باید بین ۱ تا ۱۰۰ باشد."})
+
+
+def get_published_room_reviews(*, user_id, room_id, page=1, page_size=20):
+    """Return only published reviews for a room in the student's own organization."""
+    _validate_review_pagination(page, page_size)
+    offset = (page - 1) * page_size
+
+    with connection.cursor() as cursor:
+        organization_id = _get_active_student_organization(cursor, user_id)
+
+        cursor.execute(
+            """
+            SELECT
+                r.id,
+                r.room_number,
+                r.floor_number,
+                b.id AS block_id,
+                b.name AS building_name
+            FROM public.rooms r
+            JOIN public.blocks b ON b.id = r.block_id
+            JOIN public.organizations o ON o.id = b.organization_id
+            WHERE r.id = %s
+              AND b.organization_id = %s
+              AND r.is_active = TRUE
+              AND b.is_active = TRUE
+              AND o.is_active = TRUE
+            """,
+            [room_id, organization_id],
+        )
+        room_row = cursor.fetchone()
+        if room_row is None:
+            raise NotFound("اتاق موردنظر در مجموعهٔ شما پیدا نشد.")
+
+        room = {
+            "id": room_row[0],
+            "room_number": room_row[1],
+            "floor_number": room_row[2],
+            "block_id": room_row[3],
+            "building_name": room_row[4],
+        }
+
+        base_from = """
+            FROM public.room_reviews review
+            JOIN public.bed_reservations reservation
+                ON reservation.id = review.reservation_id
+            JOIN public.student_profiles author_profile
+                ON author_profile.id = reservation.student_profile_id
+            JOIN public.users author
+                ON author.id = author_profile.user_id
+            JOIN public.beds bed
+                ON bed.id = reservation.bed_id
+            JOIN public.rooms review_room
+                ON review_room.id = bed.room_id
+            JOIN public.blocks review_block
+                ON review_block.id = review_room.block_id
+            LEFT JOIN LATERAL (
+                SELECT registry.student_number
+                FROM public.student_registry registry
+                WHERE registry.user_id = author.id
+                  AND registry.organization_id = %s
+                ORDER BY registry.created_at DESC, registry.id DESC
+                LIMIT 1
+            ) author_registry ON TRUE
+            WHERE review.status = 'PUBLISHED'
+              AND review_room.id = %s
+              AND review_block.organization_id = %s
+        """
+        base_params = [organization_id, room_id, organization_id]
+
+        cursor.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(ROUND(AVG(review.rating)::numeric, 1), 0)::float, "
+            "COUNT(*) FILTER (WHERE review.rating = 1), "
+            "COUNT(*) FILTER (WHERE review.rating = 2), "
+            "COUNT(*) FILTER (WHERE review.rating = 3), "
+            "COUNT(*) FILTER (WHERE review.rating = 4), "
+            "COUNT(*) FILTER (WHERE review.rating = 5) " + base_from,
+            base_params,
+        )
+        total_count, average, one, two, three, four, five = cursor.fetchone()
+
+        cursor.execute(
+            """
+            SELECT
+                review.id,
+                review.reservation_id,
+                review.rating,
+                review.comment,
+                review.created_at,
+                author.id AS author_user_id,
+                author.first_name AS author_first_name,
+                author.last_name AS author_last_name,
+                author_registry.student_number
+            """ + base_from + """
+            ORDER BY review.created_at DESC, review.id DESC
+            LIMIT %s OFFSET %s
+            """,
+            [*base_params, page_size, offset],
+        )
+        columns = [column[0] for column in cursor.description]
+        reviews = []
+        for row in cursor.fetchall():
+            item = dict(zip(columns, row))
+            reviews.append({
+                "id": item["id"],
+                "reservation_id": item["reservation_id"],
+                "rating": item["rating"],
+                "comment": item["comment"],
+                "created_at": item["created_at"],
+                "author": {
+                    "user_id": item["author_user_id"],
+                    "first_name": item["author_first_name"],
+                    "last_name": item["author_last_name"],
+                    "student_number": item["student_number"],
+                },
+            })
+
+    total_pages = (total_count + page_size - 1) // page_size
+    return {
+        "room": room,
+        "summary": {
+            "total_reviews": total_count,
+            "average_rating": average,
+            "rating_distribution": {
+                1: one,
+                2: two,
+                3: three,
+                4: four,
+                5: five,
+            },
+        },
+        "count": total_count,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "next_page": page + 1 if page < total_pages else None,
+        "previous_page": page - 1 if page > 1 else None,
+        "reviews": reviews,
+    }
+
+
+def get_published_student_reviews(
+    *, requester_user_id, target_student_user_id=None, page=1, page_size=20
+):
+    """Return published reviews about a student visible within the same organization.
+
+    When target_student_user_id is omitted, the authenticated student's own
+    received reviews are returned.
+    """
+    _validate_review_pagination(page, page_size)
+    offset = (page - 1) * page_size
+    target_student_user_id = target_student_user_id or requester_user_id
+
+    with connection.cursor() as cursor:
+        organization_id = _get_active_student_organization(
+            cursor, requester_user_id
+        )
+
+        cursor.execute(
+            """
+            SELECT
+                target_profile.id,
+                target_user.id,
+                target_user.first_name,
+                target_user.last_name,
+                target_registry.student_number
+            FROM public.student_profiles target_profile
+            JOIN public.users target_user
+                ON target_user.id = target_profile.user_id
+               AND target_user.role = 'STUDENT'
+               AND target_user.is_active = TRUE
+            JOIN LATERAL (
+                SELECT registry.student_number, registry.organization_id
+                FROM public.student_registry registry
+                WHERE registry.user_id = target_user.id
+                  AND registry.verification_status = 'VERIFIED'
+                  AND registry.claimed_at IS NOT NULL
+                ORDER BY registry.claimed_at DESC, registry.id DESC
+                LIMIT 1
+            ) target_registry
+                ON target_registry.organization_id = %s
+            WHERE target_user.id = %s
+            """,
+            [organization_id, target_student_user_id],
+        )
+        target_row = cursor.fetchone()
+        if target_row is None:
+            raise NotFound("دانشجوی موردنظر در مجموعهٔ شما پیدا نشد.")
+
+        target_profile_id, target_user_id, target_first, target_last, target_number = target_row
+
+        base_from = """
+            FROM public.student_reviews review
+            JOIN public.bed_reservations author_reservation
+                ON author_reservation.id = review.reviewer_reservation_id
+            JOIN public.student_profiles author_profile
+                ON author_profile.id = author_reservation.student_profile_id
+            JOIN public.users author
+                ON author.id = author_profile.user_id
+            JOIN public.bed_reservations target_reservation
+                ON target_reservation.id = review.reviewed_reservation_id
+            JOIN public.student_profiles target_profile
+                ON target_profile.id = target_reservation.student_profile_id
+            JOIN public.beds target_bed
+                ON target_bed.id = target_reservation.bed_id
+            JOIN public.rooms target_room
+                ON target_room.id = target_bed.room_id
+            JOIN public.blocks target_block
+                ON target_block.id = target_room.block_id
+            LEFT JOIN LATERAL (
+                SELECT registry.student_number
+                FROM public.student_registry registry
+                WHERE registry.user_id = author.id
+                  AND registry.organization_id = %s
+                ORDER BY registry.created_at DESC, registry.id DESC
+                LIMIT 1
+            ) author_registry ON TRUE
+            WHERE review.status = 'PUBLISHED'
+              AND target_profile.id = %s
+              AND target_block.organization_id = %s
+        """
+        base_params = [organization_id, target_profile_id, organization_id]
+
+        cursor.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(ROUND(AVG(review.rating)::numeric, 1), 0)::float, "
+            "COUNT(*) FILTER (WHERE review.rating = 1), "
+            "COUNT(*) FILTER (WHERE review.rating = 2), "
+            "COUNT(*) FILTER (WHERE review.rating = 3), "
+            "COUNT(*) FILTER (WHERE review.rating = 4), "
+            "COUNT(*) FILTER (WHERE review.rating = 5) " + base_from,
+            base_params,
+        )
+        total_count, average, one, two, three, four, five = cursor.fetchone()
+
+        cursor.execute(
+            """
+            SELECT
+                review.id,
+                review.reviewer_reservation_id,
+                review.reviewed_reservation_id,
+                review.rating,
+                review.comment,
+                review.created_at,
+                author.id AS author_user_id,
+                author.first_name AS author_first_name,
+                author.last_name AS author_last_name,
+                author_registry.student_number,
+                target_room.id AS room_id,
+                target_room.room_number,
+                target_block.name AS building_name
+            """ + base_from + """
+            ORDER BY review.created_at DESC, review.id DESC
+            LIMIT %s OFFSET %s
+            """,
+            [*base_params, page_size, offset],
+        )
+        columns = [column[0] for column in cursor.description]
+        reviews = []
+        for row in cursor.fetchall():
+            item = dict(zip(columns, row))
+            reviews.append({
+                "id": item["id"],
+                "reviewer_reservation_id": item["reviewer_reservation_id"],
+                "reviewed_reservation_id": item["reviewed_reservation_id"],
+                "rating": item["rating"],
+                "comment": item["comment"],
+                "created_at": item["created_at"],
+                "author": {
+                    "user_id": item["author_user_id"],
+                    "first_name": item["author_first_name"],
+                    "last_name": item["author_last_name"],
+                    "student_number": item["student_number"],
+                },
+                "room": {
+                    "id": item["room_id"],
+                    "room_number": item["room_number"],
+                    "building_name": item["building_name"],
+                },
+            })
+
+    total_pages = (total_count + page_size - 1) // page_size
+    return {
+        "student": {
+            "user_id": target_user_id,
+            "first_name": target_first,
+            "last_name": target_last,
+            "student_number": target_number,
+        },
+        "summary": {
+            "total_reviews": total_count,
+            "average_rating": average,
+            "rating_distribution": {
+                1: one,
+                2: two,
+                3: three,
+                4: four,
+                5: five,
+            },
+        },
+        "count": total_count,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "next_page": page + 1 if page < total_pages else None,
+        "previous_page": page - 1 if page > 1 else None,
+        "reviews": reviews,
+    }
