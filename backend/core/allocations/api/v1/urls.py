@@ -7,6 +7,8 @@ from .views import (
     OrganizationBedReservationReviewView,
 )
 
+from .current_room_views import StudentCurrentRoomView
+
 
 urlpatterns = [
     path(
@@ -28,5 +30,11 @@ urlpatterns = [
         "organizations/<int:organization_id>/reservations/<int:reservation_id>/review/",
         OrganizationBedReservationReviewView.as_view(),
         name="organization-bed-reservation-review",
+    ),
+
+    path(
+    "current-room/",
+    StudentCurrentRoomView.as_view(),
+    name="student-current-room",
     ),
 ]
