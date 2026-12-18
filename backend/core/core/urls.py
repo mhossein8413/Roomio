@@ -52,6 +52,8 @@ urlpatterns = [
 
     # Interactions API
     path("interactions/", include("interactions.urls")),
+
+    path("chat/", include("chat.urls")),
 ]
 
 

@@ -46,6 +46,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
 
     # Third Party Apps
+    "channels",
     "rest_framework",
     "corsheaders",
     "drf_spectacular",
@@ -57,6 +58,7 @@ INSTALLED_APPS = [
     "students.apps.StudentsConfig",
     "allocations.apps.AllocationsConfig",
     "interactions.apps.InteractionsConfig",
+    "chat.apps.ChatConfig",
 ]
 
 MIDDLEWARE = [
@@ -198,3 +200,12 @@ STATIC_ROOT = BASE_DIR / 'static'
 
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / 'media' 
+
+ASGI_APPLICATION = "core.asgi.application"
+
+# Local development
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels.layers.InMemoryChannelLayer",
+    },
+}
