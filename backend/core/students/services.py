@@ -9,6 +9,7 @@ from rest_framework.exceptions import (
 )
 
 from accounts.security import hash_national_id, normalize_national_id
+from tenants.audit import log_activity
 
 PROFILE_FIELDS = (
     "major",
@@ -836,3 +837,145 @@ def save_student_profile(
 
     # 10. Return the final saved profile.
     return get_student_profile(user_id=user_id)
+
+def block_organization_student(
+    *,
+    organization_id,
+    student_id,
+    actor_user_id,
+    actor_role,
+):
+    """
+    Block a verified student account by an active administrator
+    of the same organization.
+    """
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+
+            # 1. Verify organization administrator access.
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM public.organizations o
+                    JOIN public.organization_memberships om
+                        ON om.organization_id = o.id
+                    JOIN public.users admin
+                        ON admin.id = om.user_id
+                    WHERE o.id = %s
+                      AND o.is_active = TRUE
+                      AND om.user_id = %s
+                      AND om.is_active = TRUE
+                      AND om.membership_role = 'ADMIN'
+                      AND admin.role = 'ORGANIZATION_ADMIN'
+                      AND admin.is_active = TRUE
+                )
+                """,
+                [organization_id, actor_user_id],
+            )
+
+            if not cursor.fetchone()[0]:
+                raise PermissionDenied(
+                    "شما دسترسی فعال برای مسدودسازی دانشجویان این مجموعه ندارید."
+                )
+
+            # 2. Lock the verified student account.
+            cursor.execute(
+                """
+                SELECT
+                    sr.id,
+                    sr.organization_id,
+                    sr.user_id,
+                    sr.first_name,
+                    sr.last_name,
+                    sr.student_number,
+                    sr.verification_status,
+                    u.is_active AS user_is_active
+
+                FROM public.student_registry sr
+
+                INNER JOIN public.users u
+                    ON u.id = sr.user_id
+
+                WHERE sr.id = %s
+                  AND sr.organization_id = %s
+                  AND sr.verification_status = 'VERIFIED'
+                  AND u.role = 'STUDENT'
+
+                FOR UPDATE OF sr, u
+                """,
+                [student_id, organization_id],
+            )
+
+            row = cursor.fetchone()
+
+            if row is None:
+                raise NotFound(
+                    "دانشجوی تأییدشده‌ای با این شناسه در مجموعه پیدا نشد."
+                )
+
+            student = _row_to_dict(cursor, row)
+
+            # 3. Avoid duplicate blocking operations.
+            if not student["user_is_active"]:
+                return {
+                    "id": student["id"],
+                    "organization_id": student["organization_id"],
+                    "user_id": student["user_id"],
+                    "first_name": student["first_name"],
+                    "last_name": student["last_name"],
+                    "student_number": student["student_number"],
+                    "verification_status": student["verification_status"],
+                    "user_is_active": False,
+                    "already_blocked": True,
+                }
+
+            # 4. Block student account.
+            cursor.execute(
+                """
+                UPDATE public.users
+                SET
+                    is_active = FALSE,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                  AND role = 'STUDENT'
+                  AND is_active = TRUE
+                RETURNING id
+                """,
+                [student["user_id"]],
+            )
+
+            if cursor.fetchone() is None:
+                raise ValidationError(
+                    "وضعیت حساب دانشجو تغییر کرده است؛ دوباره تلاش کنید."
+                )
+
+            # 5. Record the blocking operation.
+            log_activity(
+                cursor=cursor,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                action="ORGANIZATION_STUDENT_BLOCKED",
+                entity_type="STUDENT",
+                entity_id=student["user_id"],
+                organization_id=organization_id,
+                changes={
+                    "is_active": {
+                        "old": True,
+                        "new": False,
+                    }
+                },
+            )
+
+            return {
+                "id": student["id"],
+                "organization_id": student["organization_id"],
+                "user_id": student["user_id"],
+                "first_name": student["first_name"],
+                "last_name": student["last_name"],
+                "student_number": student["student_number"],
+                "verification_status": student["verification_status"],
+                "user_is_active": False,
+                "already_blocked": False,
+            }

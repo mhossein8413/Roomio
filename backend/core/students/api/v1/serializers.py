@@ -1,6 +1,20 @@
+import warnings
+
+from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 
 from accounts.security import normalize_national_id
+
+
+MAX_PROFILE_IMAGE_SIZE = 5 * 1024 * 1024
+MAX_PROFILE_IMAGE_PIXELS = 25_000_000
+MAX_PROFILE_IMAGE_DIMENSION = 8000
+
+ALLOWED_PROFILE_IMAGE_FORMATS = {
+    "JPEG",
+    "PNG",
+    "WEBP",
+}
 
 
 class StudentCreateSerializer(serializers.Serializer):
@@ -223,7 +237,7 @@ class StudentLifestyleFieldsSerializer(serializers.Serializer):
 
 class StudentProfileUpdateSerializer(serializers.Serializer):
     """
-    Validate profile completion and partial profile updates.
+    Validate profile completion, partial updates and profile image upload.
     """
 
     profile = StudentProfileFieldsSerializer(
@@ -234,10 +248,70 @@ class StudentProfileUpdateSerializer(serializers.Serializer):
         required=False,
     )
 
+    profile_image = serializers.ImageField(
+        required=False,
+        write_only=True,
+        allow_empty_file=False,
+    )
+
+    def validate_profile_image(self, value):
+        """
+        Validate image size, actual image format and dimensions.
+        """
+
+        if value.size > MAX_PROFILE_IMAGE_SIZE:
+            raise serializers.ValidationError(
+                "حجم عکس پروفایل نباید بیشتر از ۵ مگابایت باشد."
+            )
+
+        try:
+            value.seek(0)
+
+            with warnings.catch_warnings():
+                warnings.simplefilter(
+                    "error",
+                    Image.DecompressionBombWarning,
+                )
+
+                with Image.open(value) as image:
+                    image_format = image.format
+                    width, height = image.size
+
+                    if image_format not in ALLOWED_PROFILE_IMAGE_FORMATS:
+                        raise serializers.ValidationError(
+                            "فرمت عکس باید JPEG، PNG یا WebP باشد."
+                        )
+
+                    if (
+                        width > MAX_PROFILE_IMAGE_DIMENSION
+                        or height > MAX_PROFILE_IMAGE_DIMENSION
+                        or width * height > MAX_PROFILE_IMAGE_PIXELS
+                    ):
+                        raise serializers.ValidationError(
+                            "ابعاد عکس پروفایل بیش از حد مجاز است."
+                        )
+
+                    image.verify()
+
+        except (
+            UnidentifiedImageError,
+            OSError,
+            Image.DecompressionBombError,
+            Image.DecompressionBombWarning,
+        ):
+            raise serializers.ValidationError(
+                "فایل ارسالی یک تصویر معتبر نیست."
+            )
+
+        finally:
+            value.seek(0)
+
+        return value
+
     def validate(self, attrs):
         if not attrs:
             raise serializers.ValidationError(
-                "حداقل یک بخش برای ذخیره اطلاعات ارسال کنید."
+                "حداقل یک بخش یا عکس برای ذخیره ارسال کنید."
             )
 
         if "profile" in attrs and not attrs["profile"]:
@@ -279,6 +353,19 @@ class StudentProfileUpdateSerializer(serializers.Serializer):
             missing_lifestyle = (
                 required_lifestyle_fields - set(lifestyle_data.keys())
             )
+
+            errors = {}
+
+            if missing_profile:
+                errors["profile"] = {
+                    "missing_fields": sorted(missing_profile)
+                }
+
+            if missing_lifestyle:
+                errors["lifestyle"] = {
+                    "missing_fields": sorted(missing_lifestyle)
+                }
+
             invalid_profile = [
                 field
                 for field in required_profile_fields
@@ -305,24 +392,14 @@ class StudentProfileUpdateSerializer(serializers.Serializer):
 
             if invalid_profile:
                 errors["profile"] = {
-                    "invalid_fields": invalid_profile
+                    **errors.get("profile", {}),
+                    "invalid_fields": invalid_profile,
                 }
 
             if invalid_lifestyle:
                 errors["lifestyle"] = {
-                    "invalid_fields": invalid_lifestyle
-                }
-
-            errors = {}
-
-            if missing_profile:
-                errors["profile"] = {
-                    "missing_fields": sorted(missing_profile)
-                }
-
-            if missing_lifestyle:
-                errors["lifestyle"] = {
-                    "missing_fields": sorted(missing_lifestyle)
+                    **errors.get("lifestyle", {}),
+                    "invalid_fields": invalid_lifestyle,
                 }
 
             if errors:

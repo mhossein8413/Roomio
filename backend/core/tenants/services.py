@@ -1278,3 +1278,536 @@ def get_super_admin_activity_logs(*, page=1, page_size=20):
         ),
         "activities": activities,
     }
+
+def get_organization_dashboard_stats(*, organization_id):
+    """
+    Retrieve dashboard statistics for one organization.
+    Uses raw SQL and never includes data from other organizations.
+    """
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            WITH organization AS (
+                SELECT
+                    id,
+                    name,
+                    organization_type,
+                    is_active
+                FROM public.organizations
+                WHERE id = %s
+            ),
+
+            student_stats AS (
+                SELECT
+                    COUNT(*) AS total_registered_students,
+
+                    COUNT(*) FILTER (
+                        WHERE sr.verification_status = 'VERIFIED'
+                    ) AS verified_students,
+
+                    COUNT(*) FILTER (
+                        WHERE sr.verification_status = 'PENDING'
+                    ) AS pending_verification_students,
+
+                    COUNT(*) FILTER (
+                        WHERE sr.verification_status = 'REVOKED'
+                    ) AS revoked_students,
+
+                    COUNT(*) FILTER (
+                        WHERE sr.verification_status = 'VERIFIED'
+                          AND u.is_active = TRUE
+                    ) AS active_students,
+
+                    COUNT(*) FILTER (
+                        WHERE sr.verification_status = 'VERIFIED'
+                          AND u.is_active = FALSE
+                    ) AS blocked_students
+
+                FROM public.student_registry sr
+
+                LEFT JOIN public.users u
+                    ON u.id = sr.user_id
+
+                WHERE sr.organization_id = (
+                    SELECT id FROM organization
+                )
+            ),
+
+            block_stats AS (
+                SELECT
+                    COUNT(*) AS total_blocks,
+
+                    COUNT(*) FILTER (
+                        WHERE is_active = TRUE
+                    ) AS active_blocks
+
+                FROM public.blocks
+
+                WHERE organization_id = (
+                    SELECT id FROM organization
+                )
+            ),
+
+            room_stats AS (
+                SELECT
+                    COUNT(*) AS total_rooms,
+
+                    COUNT(*) FILTER (
+                        WHERE r.is_active = TRUE
+                          AND b.is_active = TRUE
+                    ) AS active_rooms
+
+                FROM public.rooms r
+
+                INNER JOIN public.blocks b
+                    ON b.id = r.block_id
+
+                WHERE b.organization_id = (
+                    SELECT id FROM organization
+                )
+            ),
+
+            bed_stats AS (
+                SELECT
+                    COUNT(*) AS total_beds,
+
+                    COUNT(*) FILTER (
+                        WHERE bd.is_active = TRUE
+                          AND r.is_active = TRUE
+                          AND b.is_active = TRUE
+                    ) AS active_beds,
+
+                    COUNT(*) FILTER (
+                        WHERE bd.is_active = TRUE
+                          AND r.is_active = TRUE
+                          AND b.is_active = TRUE
+                          AND EXISTS (
+                              SELECT 1
+                              FROM public.bed_reservations br
+                              WHERE br.bed_id = bd.id
+                                AND br.status = 'APPROVED'
+                                AND br.start_date <= CURRENT_DATE
+                                AND (
+                                    br.end_date IS NULL
+                                    OR br.end_date > CURRENT_DATE
+                                )
+                          )
+                    ) AS occupied_beds
+
+                FROM public.beds bd
+
+                INNER JOIN public.rooms r
+                    ON r.id = bd.room_id
+
+                INNER JOIN public.blocks b
+                    ON b.id = r.block_id
+
+                WHERE b.organization_id = (
+                    SELECT id FROM organization
+                )
+            ),
+
+            reservation_stats AS (
+                SELECT
+                    COUNT(*) AS total_reservations,
+
+                    COUNT(*) FILTER (
+                        WHERE br.status = 'PENDING'
+                    ) AS pending_reservations,
+
+                    COUNT(*) FILTER (
+                        WHERE br.status = 'APPROVED'
+                    ) AS approved_reservations,
+
+                    COUNT(*) FILTER (
+                        WHERE br.status = 'REJECTED'
+                    ) AS rejected_reservations,
+
+                    COUNT(*) FILTER (
+                        WHERE br.status = 'CANCELLED'
+                    ) AS cancelled_reservations,
+
+                    COUNT(*) FILTER (
+                        WHERE br.status = 'COMPLETED'
+                    ) AS completed_reservations
+
+                FROM public.bed_reservations br
+
+                INNER JOIN public.beds bd
+                    ON bd.id = br.bed_id
+
+                INNER JOIN public.rooms r
+                    ON r.id = bd.room_id
+
+                INNER JOIN public.blocks b
+                    ON b.id = r.block_id
+
+                WHERE b.organization_id = (
+                    SELECT id FROM organization
+                )
+            ),
+
+            relocation_stats AS (
+                SELECT
+                    COUNT(*) AS total_relocation_requests,
+
+                    COUNT(*) FILTER (
+                        WHERE lr.status = 'PENDING'
+                    ) AS pending_relocation_requests,
+
+                    COUNT(*) FILTER (
+                        WHERE lr.status = 'WAITING_STUDENT'
+                    ) AS waiting_student_relocation_requests,
+
+                    COUNT(*) FILTER (
+                        WHERE lr.status = 'APPROVED'
+                    ) AS approved_relocation_requests,
+
+                    COUNT(*) FILTER (
+                        WHERE lr.status = 'REJECTED'
+                    ) AS rejected_relocation_requests,
+
+                    COUNT(*) FILTER (
+                        WHERE lr.status = 'CANCELLED'
+                    ) AS cancelled_relocation_requests
+
+                FROM public.relocation_requests lr
+
+                INNER JOIN public.bed_reservations br
+                    ON br.id = lr.current_reservation_id
+
+                INNER JOIN public.beds current_bed
+                    ON current_bed.id = br.bed_id
+
+                INNER JOIN public.rooms current_room
+                    ON current_room.id = current_bed.room_id
+
+                INNER JOIN public.blocks current_block
+                    ON current_block.id = current_room.block_id
+
+                INNER JOIN public.beds target_bed
+                    ON target_bed.id = lr.requested_bed_id
+
+                INNER JOIN public.rooms target_room
+                    ON target_room.id = target_bed.room_id
+
+                INNER JOIN public.blocks target_block
+                    ON target_block.id = target_room.block_id
+
+                WHERE current_block.organization_id = (
+                    SELECT id FROM organization
+                )
+                  AND target_block.organization_id = (
+                    SELECT id FROM organization
+                )
+            ),
+
+            review_stats AS (
+                SELECT
+
+                    (
+                        SELECT COUNT(*)
+                        FROM public.room_reviews rr
+
+                        INNER JOIN public.bed_reservations br
+                            ON br.id = rr.reservation_id
+
+                        INNER JOIN public.beds bd
+                            ON bd.id = br.bed_id
+
+                        INNER JOIN public.rooms r
+                            ON r.id = bd.room_id
+
+                        INNER JOIN public.blocks b
+                            ON b.id = r.block_id
+
+                        WHERE b.organization_id = (
+                            SELECT id FROM organization
+                        )
+                          AND rr.status = 'PENDING'
+                    ) AS pending_room_reviews,
+
+                    (
+                        SELECT COUNT(*)
+                        FROM public.student_reviews srw
+
+                        INNER JOIN public.bed_reservations reviewer_br
+                            ON reviewer_br.id = srw.reviewer_reservation_id
+
+                        INNER JOIN public.beds bd
+                            ON bd.id = reviewer_br.bed_id
+
+                        INNER JOIN public.rooms r
+                            ON r.id = bd.room_id
+
+                        INNER JOIN public.blocks b
+                            ON b.id = r.block_id
+
+                        WHERE b.organization_id = (
+                            SELECT id FROM organization
+                        )
+                          AND srw.status = 'PENDING'
+                    ) AS pending_student_reviews,
+
+                    (
+                        SELECT COUNT(*)
+                        FROM public.room_reviews rr
+
+                        INNER JOIN public.bed_reservations br
+                            ON br.id = rr.reservation_id
+
+                        INNER JOIN public.beds bd
+                            ON bd.id = br.bed_id
+
+                        INNER JOIN public.rooms r
+                            ON r.id = bd.room_id
+
+                        INNER JOIN public.blocks b
+                            ON b.id = r.block_id
+
+                        WHERE b.organization_id = (
+                            SELECT id FROM organization
+                        )
+                          AND rr.status = 'PUBLISHED'
+                    ) AS published_room_reviews,
+
+                    COALESCE(
+                        (
+                            SELECT ROUND(AVG(rr.rating)::numeric, 2)
+                            FROM public.room_reviews rr
+
+                            INNER JOIN public.bed_reservations br
+                                ON br.id = rr.reservation_id
+
+                            INNER JOIN public.beds bd
+                                ON bd.id = br.bed_id
+
+                            INNER JOIN public.rooms r
+                                ON r.id = bd.room_id
+
+                            INNER JOIN public.blocks b
+                                ON b.id = r.block_id
+
+                            WHERE b.organization_id = (
+                                SELECT id FROM organization
+                            )
+                              AND rr.status = 'PUBLISHED'
+                        ),
+                        0
+                    ) AS published_room_average_rating
+            ),
+
+            task_stats AS (
+                SELECT
+                    COUNT(*) AS total_tasks,
+
+                    COUNT(*) FILTER (
+                        WHERE rt.status = 'PENDING'
+                    ) AS pending_tasks,
+
+                    COUNT(*) FILTER (
+                        WHERE rt.status = 'IN_PROGRESS'
+                    ) AS in_progress_tasks,
+
+                    COUNT(*) FILTER (
+                        WHERE rt.status IN ('PENDING', 'IN_PROGRESS')
+                    ) AS open_tasks,
+
+                    COUNT(*) FILTER (
+                        WHERE rt.status IN ('PENDING', 'IN_PROGRESS')
+                          AND rt.due_at IS NOT NULL
+                          AND rt.due_at < CURRENT_TIMESTAMP
+                    ) AS overdue_tasks
+
+                FROM public.room_tasks rt
+
+                INNER JOIN public.rooms r
+                    ON r.id = rt.room_id
+
+                INNER JOIN public.blocks b
+                    ON b.id = r.block_id
+
+                WHERE b.organization_id = (
+                    SELECT id FROM organization
+                )
+            )
+
+            SELECT
+                o.id AS organization_id,
+                o.name AS organization_name,
+                o.organization_type,
+                o.is_active AS organization_is_active,
+
+                ss.total_registered_students,
+                ss.verified_students,
+                ss.pending_verification_students,
+                ss.revoked_students,
+                ss.active_students,
+                ss.blocked_students,
+
+                bs.total_blocks,
+                bs.active_blocks,
+
+                rs.total_rooms,
+                rs.active_rooms,
+
+                beds.total_beds,
+                beds.active_beds,
+                beds.occupied_beds,
+
+                reservations.total_reservations,
+                reservations.pending_reservations,
+                reservations.approved_reservations,
+                reservations.rejected_reservations,
+                reservations.cancelled_reservations,
+                reservations.completed_reservations,
+
+                relocations.total_relocation_requests,
+                relocations.pending_relocation_requests,
+                relocations.waiting_student_relocation_requests,
+                relocations.approved_relocation_requests,
+                relocations.rejected_relocation_requests,
+                relocations.cancelled_relocation_requests,
+
+                reviews.pending_room_reviews,
+                reviews.pending_student_reviews,
+                reviews.published_room_reviews,
+                reviews.published_room_average_rating,
+
+                tasks.total_tasks,
+                tasks.pending_tasks,
+                tasks.in_progress_tasks,
+                tasks.open_tasks,
+                tasks.overdue_tasks
+
+            FROM organization o
+
+            CROSS JOIN student_stats ss
+            CROSS JOIN block_stats bs
+            CROSS JOIN room_stats rs
+            CROSS JOIN bed_stats beds
+            CROSS JOIN reservation_stats reservations
+            CROSS JOIN relocation_stats relocations
+            CROSS JOIN review_stats reviews
+            CROSS JOIN task_stats tasks
+            """,
+            [organization_id],
+        )
+
+        row = cursor.fetchone()
+
+        if row is None:
+            raise NotFound("مجموعه موردنظر پیدا نشد.")
+
+        data = _row_to_dict(cursor, row)
+
+    def number(field):
+        return int(data[field] or 0)
+
+    # Bed occupancy calculations.
+    active_beds = number("active_beds")
+    occupied_beds = number("occupied_beds")
+
+    available_beds = max(
+        active_beds - occupied_beds,
+        0,
+    )
+
+    occupancy_rate = (
+        round(
+            occupied_beds * 100 / active_beds,
+            2,
+        )
+        if active_beds > 0
+        else 0
+    )
+
+    # Pending review calculations.
+    pending_reviews = (
+        number("pending_room_reviews")
+        + number("pending_student_reviews")
+    )
+
+    return {
+        "organization": {
+            "id": number("organization_id"),
+            "name": data["organization_name"],
+            "type": data["organization_type"],
+            "is_active": data["organization_is_active"],
+        },
+
+        "students": {
+            "total_registered": number(
+                "total_registered_students"
+            ),
+            "verified": number("verified_students"),
+            "active": number("active_students"),
+            "blocked": number("blocked_students"),
+            "pending_verification": number(
+                "pending_verification_students"
+            ),
+            "revoked": number("revoked_students"),
+        },
+
+        "infrastructure": {
+            "blocks": {
+                "total": number("total_blocks"),
+                "active": number("active_blocks"),
+            },
+
+            "rooms": {
+                "total": number("total_rooms"),
+                "active": number("active_rooms"),
+            },
+
+            "beds": {
+                "total": number("total_beds"),
+                "active": active_beds,
+                "occupied": occupied_beds,
+                "available": available_beds,
+                "occupancy_rate_percent": occupancy_rate,
+            },
+        },
+
+        "reservations": {
+            "total": number("total_reservations"),
+            "pending": number("pending_reservations"),
+            "approved": number("approved_reservations"),
+            "rejected": number("rejected_reservations"),
+            "cancelled": number("cancelled_reservations"),
+            "completed": number("completed_reservations"),
+        },
+
+        "relocation_requests": {
+            "total": number("total_relocation_requests"),
+            "pending": number("pending_relocation_requests"),
+            "waiting_for_student": number(
+                "waiting_student_relocation_requests"
+            ),
+            "approved": number("approved_relocation_requests"),
+            "rejected": number("rejected_relocation_requests"),
+            "cancelled": number("cancelled_relocation_requests"),
+        },
+
+        "reviews": {
+            "pending_room": number("pending_room_reviews"),
+            "pending_student": number("pending_student_reviews"),
+            "pending_total": pending_reviews,
+            "published_room_count": number(
+                "published_room_reviews"
+            ),
+            "published_room_average_rating": float(
+                data["published_room_average_rating"] or 0
+            ),
+        },
+
+        "tasks": {
+            "total": number("total_tasks"),
+            "pending": number("pending_tasks"),
+            "in_progress": number("in_progress_tasks"),
+            "open": number("open_tasks"),
+            "overdue": number("overdue_tasks"),
+        },
+    }
+           

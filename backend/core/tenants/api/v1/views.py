@@ -6,7 +6,6 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from tenants.permissions import IsSuperAdmin
 from tenants.services import (
     create_organization,
     get_organizations,
@@ -20,6 +19,7 @@ from tenants.services import (
     update_organization_status,
     get_organization_distribution,
     get_super_admin_activity_logs,
+    get_organization_dashboard_stats,
 )
 
 from .serializers import (
@@ -30,6 +30,10 @@ from .serializers import (
     SuperAdminActivityLogsResponseSerializer,
     OrganizationAdminStatusSerializer,
     OrganizationStatusSerializer,
+)
+from tenants.permissions import (
+    IsSuperAdmin,
+    IsOrganizationAdmin,
 )
 
 from rest_framework.exceptions import ValidationError
@@ -623,6 +627,46 @@ class SuperAdminActivityLogsView(APIView):
                 "message": "تاریخچه فعالیت‌ها با موفقیت دریافت شد.",
                 "code": "activity_logs_retrieved",
                 **response_serializer.data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+class OrganizationDashboardOverviewView(APIView):
+    """
+    Organization administrator dashboard overview.
+    Only the active administrator of the requested organization
+    can access its statistics.
+    """
+
+    permission_classes = [IsOrganizationAdmin]
+
+    def get(self, request, organization_id):
+
+        try:
+            dashboard = get_organization_dashboard_stats(
+                organization_id=organization_id,
+            )
+
+        except DatabaseError:
+            logger.exception(
+                "Database error while retrieving organization dashboard."
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت آمار داشبورد مجموعه.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "آمار داشبورد مجموعه با موفقیت دریافت شد.",
+                "code": "organization_dashboard_retrieved",
+                "dashboard": dashboard,
             },
             status=status.HTTP_200_OK,
         )

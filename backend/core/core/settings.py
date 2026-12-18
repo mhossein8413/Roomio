@@ -201,6 +201,8 @@ STATIC_ROOT = BASE_DIR / 'static'
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / 'media' 
 
+DATA_UPLOAD_MAX_MEMORY_SIZE = 6 * 1024 * 1024
+
 ASGI_APPLICATION = "core.asgi.application"
 
 # Local development
