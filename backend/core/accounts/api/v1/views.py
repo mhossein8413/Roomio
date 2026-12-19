@@ -18,7 +18,11 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from accounts.authentication import RawSQLJWTAuthentication
 from accounts.permissions import PasswordChangeRequiredPermission
-from accounts.services import authenticate_user, change_user_password
+from accounts.services import (
+    authenticate_user,
+    change_user_password,
+    get_user_me_details,
+)
 from accounts.tokens import create_jwt_tokens
 
 from .serializers import (
@@ -205,28 +209,45 @@ class RefreshView(APIView):
 
 class MeView(APIView):
     """
-    Return information about the authenticated user.
+    Return common and role-specific information
+    about the authenticated user.
     """
 
     permission_classes = [PasswordChangeRequiredPermission]
 
+    # Me is a read-only identity endpoint.
+    # It must remain available before initial password change
+    # and before student profile completion.
+    allow_password_change_only = True
+    allow_incomplete_student_profile = True
+
     def get(self, request):
 
-        user = request.user
+        try:
+            result = get_user_me_details(
+                user_id=request.user.id,
+            )
+
+        except DatabaseError:
+            logger.exception(
+                "Database error while retrieving user information."
+            )
+
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت اطلاعات حساب کاربری.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
         return Response(
             {
                 "success": True,
                 "message": "اطلاعات کاربر با موفقیت دریافت شد.",
                 "code": "user_retrieved",
-
-                "user": {
-                    "id": user.id,
-                    "first_name": user.first_name,
-                    "last_name": user.last_name,
-                    "email": user.email,
-                    "role": user.role,
-                },
+                **result,
             },
             status=status.HTTP_200_OK,
         )

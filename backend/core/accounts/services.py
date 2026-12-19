@@ -11,6 +11,8 @@ from accounts.security import (
     normalize_national_id,
 )
 
+
+
 def invalid_credentials():
     return AuthenticationFailed(
         "نام کاربری یا رمز عبور اشتباه است.",
@@ -445,3 +447,379 @@ def change_user_password(*, user_id, current_password, new_password):
             )
 
     return True
+
+def get_user_me_details(*, user_id):
+    """
+    Retrieve authenticated user information and role-specific context.
+    Uses raw SQL without Django ORM.
+    """
+
+    with connection.cursor() as cursor:
+
+        # 1. Retrieve common user information.
+        cursor.execute(
+            """
+            SELECT
+                id,
+                username,
+                first_name,
+                last_name,
+                email,
+                role,
+                is_active,
+                must_change_password,
+                email_verified_at,
+                last_login_at,
+                created_at
+
+            FROM public.users
+
+            WHERE id = %s
+            """,
+            [user_id],
+        )
+
+        user_row = cursor.fetchone()
+
+        if user_row is None:
+            raise AuthenticationFailed(
+                "حساب کاربری پیدا نشد.",
+                code="user_not_found",
+            )
+
+        (
+            db_user_id,
+            username,
+            first_name,
+            last_name,
+            email,
+            role,
+            is_active,
+            must_change_password,
+            email_verified_at,
+            last_login_at,
+            created_at,
+        ) = user_row
+
+        # Do not expose the internal HMAC-based student username.
+        public_username = (
+            None if role == "STUDENT" else username
+        )
+
+        user_data = {
+            "id": db_user_id,
+            "username": public_username,
+            "first_name": first_name,
+            "last_name": last_name,
+            "full_name": f"{first_name} {last_name}".strip(),
+            "email": email,
+            "role": role,
+            "is_active": is_active,
+            "must_change_password": must_change_password,
+            "email_verified_at": email_verified_at,
+            "last_login_at": last_login_at,
+            "created_at": created_at,
+        }
+
+        # Stable role-specific response structure.
+        context = {
+            "student": None,
+            "organization_admin": None,
+            "super_admin": None,
+        }
+
+        capabilities = {
+            "can_access_student_panel": False,
+            "can_access_organization_panel": False,
+            "can_access_super_admin_panel": False,
+        }
+
+        # 2. STUDENT context.
+        if role == "STUDENT":
+
+            cursor.execute(
+                """
+                SELECT
+                    sr.id AS registry_id,
+                    sr.organization_id,
+                    sr.student_number,
+                    sr.phone_number,
+                    sr.verification_status,
+                    sr.claimed_at,
+
+                    o.name AS organization_name,
+                    o.organization_type,
+                    o.is_active AS organization_is_active,
+
+                    sp.id AS student_profile_id,
+                    sp.major,
+                    sp.degree,
+                    sp.entry_year,
+                    sp.gender,
+                    sp.profile_image,
+
+                    lp.sleep_schedule,
+                    lp.cleanliness_sensitivity,
+                    lp.noise_tolerance,
+                    lp.study_habits,
+                    lp.social_level,
+                    lp.smoking_habit,
+                    lp.is_completed AS lifestyle_is_completed,
+                    lp.completed_at AS lifestyle_completed_at
+
+                FROM public.student_registry sr
+
+                INNER JOIN public.organizations o
+                    ON o.id = sr.organization_id
+
+                LEFT JOIN public.student_profiles sp
+                    ON sp.user_id = sr.user_id
+
+                LEFT JOIN public.lifestyle_profiles lp
+                    ON lp.student_profile_id = sp.id
+
+                WHERE sr.user_id = %s
+                  AND sr.verification_status = 'VERIFIED'
+
+                ORDER BY sr.created_at DESC, sr.id DESC
+                """,
+                [user_id],
+            )
+
+            columns = [
+                column[0]
+                for column in cursor.description
+            ]
+
+            rows = [
+                dict(zip(columns, row))
+                for row in cursor.fetchall()
+            ]
+
+            profile = None
+            profile_completion = {
+                "is_completed": False,
+                "missing_fields": [
+                    "profile.major",
+                    "profile.degree",
+                    "profile.entry_year",
+                    "lifestyle.sleep_schedule",
+                    "lifestyle.cleanliness_sensitivity",
+                    "lifestyle.noise_tolerance",
+                    "lifestyle.study_habits",
+                    "lifestyle.social_level",
+                    "lifestyle.smoking_habit",
+                    "lifestyle.is_completed",
+                ],
+            }
+
+            organizations = []
+            registrations = []
+
+            if rows:
+
+                first = rows[0]
+
+                # 3. Student academic and profile information.
+                profile = {
+                    "id": first["student_profile_id"],
+                    "major": first["major"],
+                    "degree": first["degree"],
+                    "entry_year": first["entry_year"],
+                    "gender": first["gender"],
+                    "profile_image": first["profile_image"],
+                }
+
+                # 4. Calculate profile completion.
+                required_profile_fields = {
+                    "profile.major": first["major"],
+                    "profile.degree": first["degree"],
+                    "profile.entry_year": first["entry_year"],
+                    "lifestyle.sleep_schedule": first["sleep_schedule"],
+                    "lifestyle.cleanliness_sensitivity": (
+                        first["cleanliness_sensitivity"]
+                    ),
+                    "lifestyle.noise_tolerance": first["noise_tolerance"],
+                    "lifestyle.study_habits": first["study_habits"],
+                    "lifestyle.social_level": first["social_level"],
+                    "lifestyle.smoking_habit": first["smoking_habit"],
+                }
+
+                missing_fields = [
+                    field
+                    for field, value in required_profile_fields.items()
+                    if (
+                        value is None
+                        or (
+                            isinstance(value, str)
+                            and not value.strip()
+                        )
+                    )
+                ]
+
+                lifestyle_completed = (
+                    first["lifestyle_is_completed"] is True
+                    and first["lifestyle_completed_at"] is not None
+                )
+
+                if not lifestyle_completed:
+                    missing_fields.append(
+                        "lifestyle.is_completed"
+                    )
+
+                profile_completion = {
+                    "is_completed": (
+                        len(missing_fields) == 0
+                    ),
+                    "missing_fields": missing_fields,
+                }
+
+                # 5. All verified organization registrations.
+                for row in rows:
+
+                    registrations.append({
+                        "registry_id": row["registry_id"],
+                        "student_number": row["student_number"],
+                        "phone_number": row["phone_number"],
+                        "verification_status": (
+                            row["verification_status"]
+                        ),
+                        "claimed_at": row["claimed_at"],
+                    })
+
+                    organizations.append({
+                        "id": row["organization_id"],
+                        "name": row["organization_name"],
+                        "type": row["organization_type"],
+                        "is_active": row["organization_is_active"],
+                    })
+
+            context["student"] = {
+                "student_profile": profile,
+                "profile_completion": profile_completion,
+                "registrations": registrations,
+                "organizations": organizations,
+            }
+
+            capabilities["can_access_student_panel"] = True
+
+        # 6. ORGANIZATION_ADMIN context.
+        elif role == "ORGANIZATION_ADMIN":
+
+            cursor.execute(
+                """
+                SELECT
+                    om.id AS membership_id,
+                    om.membership_role,
+                    om.is_active AS membership_is_active,
+                    om.created_at AS membership_created_at,
+
+                    o.id AS organization_id,
+                    o.name AS organization_name,
+                    o.organization_type,
+                    o.description,
+                    o.contact_phone,
+                    o.contact_email,
+                    o.address,
+                    o.is_active AS organization_is_active
+
+                FROM public.organization_memberships om
+
+                INNER JOIN public.organizations o
+                    ON o.id = om.organization_id
+
+                WHERE om.user_id = %s
+
+                ORDER BY om.created_at DESC, om.id DESC
+                """,
+                [user_id],
+            )
+
+            columns = [
+                column[0]
+                for column in cursor.description
+            ]
+
+            rows = [
+                dict(zip(columns, row))
+                for row in cursor.fetchall()
+            ]
+
+            organizations = []
+
+            for row in rows:
+
+                membership_is_active = (
+                    row["membership_is_active"]
+                )
+
+                organization_is_active = (
+                    row["organization_is_active"]
+                )
+
+                organizations.append({
+                    "membership": {
+                        "id": row["membership_id"],
+                        "role": row["membership_role"],
+                        "is_active": membership_is_active,
+                        "created_at": row["membership_created_at"],
+                    },
+
+                    "organization": {
+                        "id": row["organization_id"],
+                        "name": row["organization_name"],
+                        "type": row["organization_type"],
+                        "description": row["description"],
+                        "contact_phone": row["contact_phone"],
+                        "contact_email": row["contact_email"],
+                        "address": row["address"],
+                        "is_active": organization_is_active,
+                    },
+
+                    "can_access": (
+                        membership_is_active
+                        and organization_is_active
+                    ),
+                })
+
+            active_organizations = [
+                item
+                for item in organizations
+                if item["can_access"]
+            ]
+
+            # Only define a primary organization when there is
+            # exactly one active organization.
+            primary_organization = (
+                active_organizations[0]["organization"]
+                if len(active_organizations) == 1
+                else None
+            )
+
+            context["organization_admin"] = {
+                "organizations": organizations,
+                "active_organizations_count": len(
+                    active_organizations
+                ),
+                "primary_organization": primary_organization,
+            }
+
+            capabilities["can_access_organization_panel"] = (
+                len(active_organizations) > 0
+            )
+
+        # 7. SUPER_ADMIN context.
+        elif role == "SUPER_ADMIN":
+
+            context["super_admin"] = {
+                "access_scope": "GLOBAL",
+            }
+
+            capabilities["can_access_super_admin_panel"] = True
+
+        # 8. Return complete user context.
+        return {
+            "user": user_data,
+            "context": context,
+            "capabilities": capabilities,
+        }
