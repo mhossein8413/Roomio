@@ -78,6 +78,8 @@ def _get_relocation_request_summary(cursor, relocation_request_id):
             requester.first_name AS requester_first_name,
             requester.last_name AS requester_last_name,
             requester_registry.student_number AS requester_student_number,
+            requester_registry.phone_number AS requester_phone_number,
+            requester_profile.profile_image AS requester_avatar,
             current_bed.id AS current_bed_id,
             current_bed.bed_number AS current_bed_number,
             current_room.id AS current_room_id,
@@ -104,7 +106,7 @@ def _get_relocation_request_summary(cursor, relocation_request_id):
         JOIN public.users requester
             ON requester.id = requester_profile.user_id
         LEFT JOIN LATERAL (
-            SELECT sr.student_number
+            SELECT sr.student_number, sr.phone_number
             FROM public.student_registry sr
             WHERE sr.user_id = requester.id
             ORDER BY sr.claimed_at DESC NULLS LAST, sr.id DESC
@@ -176,6 +178,8 @@ def _get_relocation_request_summary(cursor, relocation_request_id):
             "first_name": result["requester_first_name"],
             "last_name": result["requester_last_name"],
             "student_number": result["requester_student_number"],
+            "phone_number": result["requester_phone_number"],
+            "avatar": result["requester_avatar"],
         },
         "target_student": target_student,
         "current_location": {
@@ -225,7 +229,8 @@ def create_relocation_request(*, user_id, data):
                     """
                     SELECT
                         sp.id AS student_profile_id,
-                        sr.organization_id
+                        sr.organization_id,
+                        sp.gender AS student_gender
                     FROM public.student_profiles sp
                     JOIN public.users u ON u.id = sp.user_id
                     JOIN LATERAL (
@@ -255,7 +260,12 @@ def create_relocation_request(*, user_id, data):
                     raise PermissionDenied(
                         "حساب دانشجویی فعال و تأییدشده‌ای برای شما پیدا نشد."
                     )
-                student_profile_id, organization_id = student_row
+                student_profile_id, organization_id, student_gender = student_row
+                student_gender = (student_gender or "").upper()
+                if student_gender not in {"MALE", "FEMALE"}:
+                    raise ValidationError({
+                        "gender": "جنسیت حساب شما توسط مدیر مجموعه تعیین نشده است. امکان جابه‌جایی وجود ندارد."
+                    })
 
                 # 2. Find the student's current approved stay.
                 cursor.execute(
@@ -300,7 +310,8 @@ def create_relocation_request(*, user_id, data):
                         bd.is_active AS bed_is_active,
                         r.is_active AS room_is_active,
                         b.is_active AS block_is_active,
-                        b.organization_id
+                        b.organization_id,
+                        b.gender AS block_gender
                     FROM public.beds bd
                     JOIN public.rooms r ON r.id = bd.room_id
                     JOIN public.blocks b ON b.id = r.block_id
@@ -312,6 +323,8 @@ def create_relocation_request(*, user_id, data):
                 if destination_row is None:
                     raise NotFound("تخت مقصد پیدا نشد.")
                 if destination_row[4] != organization_id:
+                    raise NotFound("تخت مقصد در مجموعه شما پیدا نشد.")
+                if destination_row[5] != student_gender:
                     raise NotFound("تخت مقصد در مجموعه شما پیدا نشد.")
                 if not all(destination_row[1:4]):
                     raise ValidationError({
@@ -667,7 +680,7 @@ def get_student_relocation_requests(
     status_filter = (status_filter or "ALL").upper()
     allowed_directions = {"ALL", "SENT", "RECEIVED"}
     allowed_statuses = {
-        "ALL", "WAITING_STUDENT", "PENDING", "APPROVED", "REJECTED", "CANCELLED"
+        "ALL", "WAITING_STUDENT", "PENDING", "PENDING_ADMIN", "APPROVED", "REJECTED", "CANCELLED"
     }
 
     if direction_filter not in allowed_directions:
@@ -691,7 +704,17 @@ def get_student_relocation_requests(
         conditions.append("(requester.id = %s OR target_user.id = %s)")
         params.extend([user_id, user_id])
 
-    if status_filter != "ALL":
+    if status_filter == "WAITING_STUDENT":
+        conditions.append("rr.status = 'WAITING_STUDENT'")
+    elif status_filter == "PENDING_ADMIN":
+        conditions.append(
+            "rr.status = 'PENDING' AND rr.target_student_response = 'ACCEPTED'"
+        )
+    elif status_filter == "PENDING":
+        conditions.append(
+            "rr.status = 'PENDING' AND rr.target_student_response = 'NOT_REQUIRED'"
+        )
+    elif status_filter != "ALL":
         conditions.append("rr.status = %s")
         params.append(status_filter)
 
@@ -943,12 +966,16 @@ def get_organization_relocation_requests(
     status_filter="ALL",
     page=1,
     page_size=20,
+    search="",
 ):
-    """List relocation requests whose current and target beds belong to an organization."""
+    """List requests that are visible/actionable in the organization admin UI.
+
+    WAITING_STUDENT is deliberately excluded from ALL because the current
+    resident must respond before a request reaches the administrator.
+    CANCELLED is kept in the student's history, not the manager decision queue.
+    """
     status_filter = (status_filter or "ALL").upper()
-    allowed_statuses = {
-        "ALL", "WAITING_STUDENT", "PENDING", "APPROVED", "REJECTED", "CANCELLED"
-    }
+    allowed_statuses = {"ALL", "PENDING", "APPROVED", "REJECTED"}
     if status_filter not in allowed_statuses:
         raise ValidationError({"status": "فیلتر وضعیت درخواست معتبر نیست."})
     if page < 1:
@@ -961,14 +988,42 @@ def get_organization_relocation_requests(
         "target_block.organization_id = %s",
     ]
     params = [organization_id, organization_id]
-    if status_filter != "ALL":
+
+    if status_filter == "ALL":
+        where.append("rr.status IN ('PENDING', 'APPROVED', 'REJECTED')")
+    else:
         where.append("rr.status = %s")
         params.append(status_filter)
+
+    search = (search or "").strip()
+    if search:
+        where.append(
+            """(
+                CONCAT_WS(' ', requester.first_name, requester.last_name) ILIKE %s
+                OR COALESCE(requester_registry.student_number, '') ILIKE %s
+                OR current_room.room_number ILIKE %s
+                OR target_room.room_number ILIKE %s
+            )"""
+        )
+        pattern = f"%{search}%"
+        params.extend([pattern, pattern, pattern, pattern])
+
     where_sql = " AND ".join(where)
     joins = """
         FROM public.relocation_requests rr
         JOIN public.bed_reservations current_reservation
             ON current_reservation.id = rr.current_reservation_id
+        JOIN public.student_profiles requester_profile
+            ON requester_profile.id = current_reservation.student_profile_id
+        JOIN public.users requester
+            ON requester.id = requester_profile.user_id
+        LEFT JOIN LATERAL (
+            SELECT sr.student_number, sr.phone_number
+            FROM public.student_registry sr
+            WHERE sr.user_id = requester.id
+            ORDER BY sr.claimed_at DESC NULLS LAST, sr.id DESC
+            LIMIT 1
+        ) requester_registry ON TRUE
         JOIN public.beds current_bed
             ON current_bed.id = current_reservation.bed_id
         JOIN public.rooms current_room
@@ -999,8 +1054,9 @@ def get_organization_relocation_requests(
             ORDER BY
                 CASE rr.status
                     WHEN 'PENDING' THEN 0
-                    WHEN 'WAITING_STUDENT' THEN 1
-                    ELSE 2
+                    WHEN 'APPROVED' THEN 1
+                    WHEN 'REJECTED' THEN 2
+                    ELSE 3
                 END,
                 rr.created_at DESC,
                 rr.id DESC
@@ -1025,6 +1081,55 @@ def get_organization_relocation_requests(
         "previous_page": page - 1 if page > 1 else None,
         "relocation_requests": requests,
     }
+
+
+def cancel_student_relocation_request(*, user_id, relocation_request_id):
+    """Allow only the initiating student to cancel a request before admin review."""
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    rr.status,
+                    source_profile.user_id AS requester_user_id
+                FROM public.relocation_requests rr
+                JOIN public.bed_reservations source_reservation
+                    ON source_reservation.id = rr.current_reservation_id
+                JOIN public.student_profiles source_profile
+                    ON source_profile.id = source_reservation.student_profile_id
+                WHERE rr.id = %s
+                FOR UPDATE OF rr
+                """,
+                [relocation_request_id],
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFound("درخواست جابه‌جایی پیدا نشد.")
+
+            request_status, requester_user_id = row
+            if requester_user_id != user_id:
+                raise PermissionDenied("فقط ثبت‌کننده درخواست می‌تواند آن را لغو کند.")
+
+            if request_status not in {"WAITING_STUDENT", "PENDING"}:
+                raise ValidationError(
+                    "فقط درخواست‌های در انتظار پاسخ یا بررسی مدیر قابل لغو هستند."
+                )
+
+            cursor.execute(
+                """
+                UPDATE public.relocation_requests
+                SET
+                    status = 'CANCELLED',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                RETURNING id
+                """,
+                [relocation_request_id],
+            )
+            if cursor.fetchone() is None:
+                raise NotFound("درخواست جابه‌جایی پیدا نشد.")
+
+            return _get_relocation_request_summary(cursor, relocation_request_id)
 
 
 def review_relocation_request(
@@ -1184,10 +1289,15 @@ def review_relocation_request(
                         target.end_date AS target_end_date,
                         destination_bed.is_active AS destination_bed_active,
                         destination_room.is_active AS destination_room_active,
-                        destination_block.is_active AS destination_block_active
+                        destination_block.is_active AS destination_block_active,
+                        source_profile.gender AS source_gender,
+                        target_profile.gender AS target_gender,
+                        destination_block.gender AS destination_gender
                     FROM public.relocation_requests rr
                     JOIN public.bed_reservations source
                         ON source.id = rr.current_reservation_id
+                    JOIN public.student_profiles source_profile
+                        ON source_profile.id = source.student_profile_id
                     JOIN public.beds destination_bed
                         ON destination_bed.id = rr.requested_bed_id
                     JOIN public.rooms destination_room
@@ -1196,6 +1306,8 @@ def review_relocation_request(
                         ON destination_block.id = destination_room.block_id
                     LEFT JOIN public.bed_reservations target
                         ON target.id = rr.target_reservation_id
+                    LEFT JOIN public.student_profiles target_profile
+                        ON target_profile.id = target.student_profile_id
                     WHERE rr.id = %s
                     FOR UPDATE OF rr
                     """,
@@ -1225,12 +1337,30 @@ def review_relocation_request(
                     destination_bed_active,
                     destination_room_active,
                     destination_block_active,
+                    source_gender,
+                    target_gender,
+                    destination_gender,
                 ) = row
 
                 if request_status != "PENDING":
                     raise ValidationError({"status": "فقط درخواست‌های در انتظار بررسی مدیر قابل تصمیم‌گیری هستند."})
                 if target_response not in {"NOT_REQUIRED", "ACCEPTED"}:
                     raise ValidationError("دانشجوی ساکن تخت مقصد هنوز موافقت نکرده است.")
+                if action == "APPROVE":
+                    normalized_source_gender = (source_gender or "").upper()
+                    normalized_target_gender = (target_gender or "").upper()
+                    normalized_destination_gender = (destination_gender or "").upper()
+                    if (
+                        normalized_source_gender not in {"MALE", "FEMALE"}
+                        or normalized_source_gender != normalized_destination_gender
+                        or (
+                            is_swap
+                            and normalized_target_gender != normalized_destination_gender
+                        )
+                    ):
+                        raise ValidationError(
+                            "جنسیت یکی از دانشجویان با جنسیت بلوک مقصد مطابقت ندارد؛ جابه‌جایی قابل تأیید نیست."
+                        )
                 if action == "REJECT":
                     cursor.execute(
                         """
@@ -1464,7 +1594,7 @@ def create_room_review(*, user_id, data):
                 # profile -> reservation lock order in other services.
                 cursor.execute(
                     """
-                    SELECT sp.id
+                    SELECT sp.id, sp.gender
                     FROM public.student_profiles sp
                     JOIN public.users u ON u.id = sp.user_id
                     WHERE sp.user_id = %s
@@ -1480,7 +1610,12 @@ def create_room_review(*, user_id, data):
                         "پروفایل فعال دانشجویی برای این حساب پیدا نشد."
                     )
 
-                student_profile_id = profile_row[0]
+                student_profile_id, student_gender = profile_row
+                student_gender = (student_gender or "").upper()
+                if student_gender not in {"MALE", "FEMALE"}:
+                    raise ValidationError({
+                        "gender": "جنسیت حساب شما توسط مدیر مجموعه تعیین نشده است."
+                    })
 
                 # The review form on the current-room page applies to the
                 # student's currently active, approved accommodation.
@@ -1501,7 +1636,8 @@ def create_room_review(*, user_id, data):
                         bd.is_active AS bed_is_active,
                         r.is_active AS room_is_active,
                         b.is_active AS block_is_active,
-                        o.is_active AS organization_is_active
+                        o.is_active AS organization_is_active,
+                        b.gender AS block_gender
                     FROM public.bed_reservations br
                     JOIN public.beds bd ON bd.id = br.bed_id
                     JOIN public.rooms r ON r.id = bd.room_id
@@ -1524,6 +1660,10 @@ def create_room_review(*, user_id, data):
                     )
 
                 reservation = _row_to_dict(cursor, reservation_row)
+                if (reservation.get("block_gender") or "").upper() != student_gender:
+                    raise ValidationError({
+                        "gender": "جنسیت دانشجو با جنسیت بلوک محل اقامت مطابقت ندارد."
+                    })
                 if not all(
                     (
                         reservation["bed_is_active"],
@@ -1603,26 +1743,21 @@ def create_room_review(*, user_id, data):
         raise
         
 def create_student_review(*, user_id, data):
-    """Create a moderated review from one student to a current/former roommate.
-
-    The client supplies the target student's user ID, not reservation IDs.
-    Reservation ownership and shared-room stay are resolved server-side.
-    """
+    """Create a moderated review about an overlapping roommate or floor-mate."""
     target_student_id = data["target_student_id"]
     rating = data["rating"]
     comment = (data.get("comment") or "").strip()
 
     if target_student_id == user_id:
         raise ValidationError({"target_student_id": "نمی‌توانید برای خودتان نظر ثبت کنید."})
-
     if not comment:
         raise ValidationError({"comment": "متن نظر الزامی است."})
 
     try:
         with transaction.atomic():
             with connection.cursor() as cursor:
-                # Resolve a pair of reservations for two different students
-                # whose approved/completed stays overlapped in the same room.
+                # Resolve a pair of overlapping stays in the same room or on
+                # the same floor of the same block and organization.
                 cursor.execute(
                     """
                     SELECT
@@ -1630,7 +1765,16 @@ def create_student_review(*, user_id, data):
                         reviewer.student_profile_id AS reviewer_profile_id,
                         reviewed.id AS reviewed_reservation_id,
                         reviewed.student_profile_id AS reviewed_profile_id,
-                        room.id AS room_id
+                        reviewer_room.id AS reviewer_room_id,
+                        CASE
+                            WHEN reviewer_room.id <> reviewed_room.id
+                                THEN 'FLOOR_MATE'
+                            WHEN (
+                                (reviewer.end_date IS NOT NULL AND reviewer.end_date <= CURRENT_DATE)
+                                OR (reviewed.end_date IS NOT NULL AND reviewed.end_date <= CURRENT_DATE)
+                            ) THEN 'FORMER_ROOMMATE'
+                            ELSE 'ROOMMATE'
+                        END AS relationship_type
                     FROM public.bed_reservations reviewer
                     JOIN public.student_profiles reviewer_profile
                         ON reviewer_profile.id = reviewer.student_profile_id
@@ -1638,8 +1782,10 @@ def create_student_review(*, user_id, data):
                         ON reviewer_user.id = reviewer_profile.user_id
                     JOIN public.beds reviewer_bed
                         ON reviewer_bed.id = reviewer.bed_id
-                    JOIN public.rooms room
-                        ON room.id = reviewer_bed.room_id
+                    JOIN public.rooms reviewer_room
+                        ON reviewer_room.id = reviewer_bed.room_id
+                    JOIN public.blocks reviewer_block
+                        ON reviewer_block.id = reviewer_room.block_id
                     JOIN public.bed_reservations reviewed
                         ON reviewed.id <> reviewer.id
                        AND reviewed.status IN ('APPROVED', 'COMPLETED')
@@ -1649,15 +1795,30 @@ def create_student_review(*, user_id, data):
                         ON reviewed_user.id = reviewed_profile.user_id
                     JOIN public.beds reviewed_bed
                         ON reviewed_bed.id = reviewed.bed_id
-                       AND reviewed_bed.room_id = room.id
+                    JOIN public.rooms reviewed_room
+                        ON reviewed_room.id = reviewed_bed.room_id
+                    JOIN public.blocks reviewed_block
+                        ON reviewed_block.id = reviewed_room.block_id
                     WHERE reviewer_user.id = %s
                       AND reviewer_user.role = 'STUDENT'
+                      AND reviewer_user.is_active = TRUE
                       AND reviewer.status IN ('APPROVED', 'COMPLETED')
                       AND reviewer.start_date <= CURRENT_DATE
                       AND reviewed_user.id = %s
                       AND reviewed_user.role = 'STUDENT'
                       AND reviewed_user.is_active = TRUE
                       AND reviewed.start_date <= CURRENT_DATE
+                      AND reviewer_block.organization_id = reviewed_block.organization_id
+                      AND reviewer_block.id = reviewed_block.id
+                      AND reviewer_block.gender = reviewed_block.gender
+                      AND reviewer_profile.gender IS NOT NULL
+                      AND reviewed_profile.gender IS NOT NULL
+                      AND UPPER(reviewer_profile.gender) = reviewer_block.gender
+                      AND UPPER(reviewed_profile.gender) = reviewed_block.gender
+                      AND (
+                          reviewer_room.id = reviewed_room.id
+                          OR reviewer_room.floor_number = reviewed_room.floor_number
+                      )
                       AND daterange(reviewer.start_date, reviewer.end_date, '[)')
                           && daterange(reviewed.start_date, reviewed.end_date, '[)')
                     ORDER BY
@@ -1669,18 +1830,23 @@ def create_student_review(*, user_id, data):
                     [user_id, target_student_id],
                 )
                 pair = cursor.fetchone()
-
                 if pair is None:
                     raise ValidationError({
-                        "target_student_id": (
-                            "برای این دانشجو اقامت مشترک تأییدشده‌ای در یک اتاق پیدا نشد. "
-                            "ثبت نظر فقط برای هم‌اتاقی فعلی یا سابق امکان‌پذیر است."
+                        "targetStudentId": (
+                            "برای این دانشجو اقامت هم‌زمان در اتاق یا طبقهٔ یک بلوک هم‌جنس پیدا نشد."
                         )
                     })
 
-                reviewer_reservation_id, reviewer_profile_id, reviewed_reservation_id, reviewed_profile_id, room_id = pair
+                (
+                    reviewer_reservation_id,
+                    reviewer_profile_id,
+                    reviewed_reservation_id,
+                    reviewed_profile_id,
+                    reviewer_room_id,
+                    relationship_type,
+                ) = pair
 
-                # Lock profiles first, then reservations, using a stable order.
+                # Lock profiles then reservations in a stable order and revalidate.
                 profile_ids = sorted({reviewer_profile_id, reviewed_profile_id})
                 cursor.execute(
                     """
@@ -1711,9 +1877,6 @@ def create_student_review(*, user_id, data):
                 if locked_reservations != set(reservation_ids):
                     raise ValidationError("یکی از رزروهای اقامت دیگر موجود نیست؛ دوباره تلاش کنید.")
 
-                # Revalidate ownership, room membership and overlapping stays
-                # after acquiring locks so a concurrent relocation cannot
-                # invalidate the pair between lookup and insert.
                 cursor.execute(
                     """
                     SELECT EXISTS (
@@ -1725,8 +1888,10 @@ def create_student_review(*, user_id, data):
                             ON reviewer_user.id = reviewer_profile.user_id
                         JOIN public.beds reviewer_bed
                             ON reviewer_bed.id = reviewer.bed_id
-                        JOIN public.rooms room
-                            ON room.id = reviewer_bed.room_id
+                        JOIN public.rooms reviewer_room
+                            ON reviewer_room.id = reviewer_bed.room_id
+                        JOIN public.blocks reviewer_block
+                            ON reviewer_block.id = reviewer_room.block_id
                         JOIN public.bed_reservations reviewed
                             ON reviewed.id = %s
                            AND reviewed.id <> reviewer.id
@@ -1736,16 +1901,30 @@ def create_student_review(*, user_id, data):
                             ON reviewed_user.id = reviewed_profile.user_id
                         JOIN public.beds reviewed_bed
                             ON reviewed_bed.id = reviewed.bed_id
-                           AND reviewed_bed.room_id = room.id
+                        JOIN public.rooms reviewed_room
+                            ON reviewed_room.id = reviewed_bed.room_id
+                        JOIN public.blocks reviewed_block
+                            ON reviewed_block.id = reviewed_room.block_id
                         WHERE reviewer.id = %s
                           AND reviewer_profile.id = %s
                           AND reviewer_user.id = %s
+                          AND reviewer_user.is_active = TRUE
                           AND reviewer.status IN ('APPROVED', 'COMPLETED')
+                          AND reviewer.start_date <= CURRENT_DATE
                           AND reviewed_profile.id = %s
                           AND reviewed_user.id = %s
                           AND reviewed_user.is_active = TRUE
-                          AND reviewed.start_date <= CURRENT_DATE
                           AND reviewed.status IN ('APPROVED', 'COMPLETED')
+                          AND reviewed.start_date <= CURRENT_DATE
+                          AND reviewer_block.id = reviewed_block.id
+                          AND reviewer_block.organization_id = reviewed_block.organization_id
+                          AND reviewer_block.gender = reviewed_block.gender
+                          AND UPPER(reviewer_profile.gender) = reviewer_block.gender
+                          AND UPPER(reviewed_profile.gender) = reviewed_block.gender
+                          AND (
+                              reviewer_room.id = reviewed_room.id
+                              OR reviewer_room.floor_number = reviewed_room.floor_number
+                          )
                           AND daterange(reviewer.start_date, reviewer.end_date, '[)')
                               && daterange(reviewed.start_date, reviewed.end_date, '[)')
                     )
@@ -1760,7 +1939,7 @@ def create_student_review(*, user_id, data):
                     ],
                 )
                 if not cursor.fetchone()[0]:
-                    raise ValidationError("اقامت مشترک این دو دانشجو تغییر کرده است؛ امکان ثبت نظر وجود ندارد.")
+                    raise ValidationError("رابطهٔ اقامت این دو دانشجو تغییر کرده است؛ امکان ثبت نظر وجود ندارد.")
 
                 cursor.execute(
                     """
@@ -1773,7 +1952,7 @@ def create_student_review(*, user_id, data):
                     [reviewer_reservation_id, reviewed_reservation_id],
                 )
                 if cursor.fetchone():
-                    raise ValidationError("برای این هم‌اتاقی و این دورهٔ اقامت قبلاً نظر ثبت کرده‌اید.")
+                    raise ValidationError("برای این دانشجو و این دورهٔ اقامت قبلاً نظر ثبت کرده‌اید.")
 
                 cursor.execute(
                     """
@@ -1802,21 +1981,23 @@ def create_student_review(*, user_id, data):
                 )
                 review = _row_to_dict(cursor, cursor.fetchone())
 
-                # Return the two students and the shared room for the client.
                 cursor.execute(
                     """
                     SELECT
-                        room.id AS room_id,
-                        room.room_number,
-                        room.floor_number,
-                        block.id AS block_id,
-                        block.name AS building,
                         reviewer_user.id AS reviewer_user_id,
                         reviewer_user.first_name AS reviewer_first_name,
                         reviewer_user.last_name AS reviewer_last_name,
                         reviewed_user.id AS reviewed_user_id,
                         reviewed_user.first_name AS reviewed_first_name,
-                        reviewed_user.last_name AS reviewed_last_name
+                        reviewed_user.last_name AS reviewed_last_name,
+                        reviewer_room.id AS reviewer_room_id,
+                        reviewer_room.room_number AS reviewer_room_number,
+                        reviewer_room.floor_number AS reviewer_floor_number,
+                        reviewer_block.id AS block_id,
+                        reviewer_block.name AS building_name,
+                        reviewed_room.id AS target_room_id,
+                        reviewed_room.room_number AS target_room_number,
+                        reviewed_room.floor_number AS target_floor_number
                     FROM public.bed_reservations reviewer
                     JOIN public.student_profiles reviewer_profile
                         ON reviewer_profile.id = reviewer.student_profile_id
@@ -1824,22 +2005,26 @@ def create_student_review(*, user_id, data):
                         ON reviewer_user.id = reviewer_profile.user_id
                     JOIN public.beds reviewer_bed
                         ON reviewer_bed.id = reviewer.bed_id
-                    JOIN public.rooms room
-                        ON room.id = reviewer_bed.room_id
-                    JOIN public.blocks block
-                        ON block.id = room.block_id
+                    JOIN public.rooms reviewer_room
+                        ON reviewer_room.id = reviewer_bed.room_id
+                    JOIN public.blocks reviewer_block
+                        ON reviewer_block.id = reviewer_room.block_id
                     JOIN public.bed_reservations reviewed
                         ON reviewed.id = %s
                     JOIN public.student_profiles reviewed_profile
                         ON reviewed_profile.id = reviewed.student_profile_id
                     JOIN public.users reviewed_user
                         ON reviewed_user.id = reviewed_profile.user_id
+                    JOIN public.beds reviewed_bed
+                        ON reviewed_bed.id = reviewed.bed_id
+                    JOIN public.rooms reviewed_room
+                        ON reviewed_room.id = reviewed_bed.room_id
                     WHERE reviewer.id = %s
                     """,
                     [reviewed_reservation_id, reviewer_reservation_id],
                 )
                 context = _row_to_dict(cursor, cursor.fetchone())
-
+                review["relationship_type"] = relationship_type
                 review["reviewer"] = {
                     "user_id": context["reviewer_user_id"],
                     "first_name": context["reviewer_first_name"],
@@ -1851,11 +2036,14 @@ def create_student_review(*, user_id, data):
                     "last_name": context["reviewed_last_name"],
                 }
                 review["room"] = {
-                    "room_id": context["room_id"],
-                    "room_number": context["room_number"],
-                    "floor_number": context["floor_number"],
+                    "room_id": context["reviewer_room_id"],
+                    "room_number": context["reviewer_room_number"],
+                    "floor_number": context["reviewer_floor_number"],
                     "block_id": context["block_id"],
-                    "building": context["building"],
+                    "building": context["building_name"],
+                    "target_room_id": context["target_room_id"],
+                    "target_room_number": context["target_room_number"],
+                    "target_floor_number": context["target_floor_number"],
                 }
                 return review
 
@@ -1863,9 +2051,9 @@ def create_student_review(*, user_id, data):
         cause = getattr(exc, "__cause__", None)
         constraint_name = getattr(getattr(cause, "diag", None), "constraint_name", None)
         if constraint_name == "uq_student_reviews_reservation_pair":
-            raise ValidationError("برای این هم‌اتاقی و این دورهٔ اقامت قبلاً نظر ثبت کرده‌اید.") from exc
+            raise ValidationError("برای این دانشجو و این دورهٔ اقامت قبلاً نظر ثبت کرده‌اید.") from exc
         raise
-    
+
 def _review_rows_cte_sql():
     """Shared, organization-scoped projection for room and student reviews."""
     return """
@@ -1915,6 +2103,8 @@ def _review_rows_cte_sql():
                 ORDER BY sr.created_at DESC, sr.id DESC
                 LIMIT 1
             ) reviewer_registry ON TRUE
+            WHERE sp.gender IS NOT NULL
+              AND UPPER(sp.gender) = b.gender
 
             UNION ALL
 
@@ -1961,6 +2151,24 @@ def _review_rows_cte_sql():
                 ON r.id = bd.room_id
             JOIN public.blocks b
                 ON b.id = r.block_id
+            JOIN public.beds reviewed_bed
+                ON reviewed_bed.id = reviewed_br.bed_id
+            JOIN public.rooms reviewed_room
+                ON reviewed_room.id = reviewed_bed.room_id
+            JOIN public.blocks reviewed_block
+                ON reviewed_block.id = reviewed_room.block_id
+               AND reviewed_block.id = b.id
+               AND reviewed_block.organization_id = b.organization_id
+               AND (
+                   reviewed_room.id = r.id
+                   OR reviewed_room.floor_number = r.floor_number
+               )
+               AND reviewer_sp.gender IS NOT NULL
+               AND reviewed_sp.gender IS NOT NULL
+               AND UPPER(reviewer_sp.gender) = b.gender
+               AND UPPER(reviewed_sp.gender) = b.gender
+               AND daterange(reviewer_br.start_date, reviewer_br.end_date, '[)')
+                   && daterange(reviewed_br.start_date, reviewed_br.end_date, '[)')
             LEFT JOIN LATERAL (
                 SELECT registry.student_number
                 FROM public.student_registry registry
@@ -1990,8 +2198,9 @@ def get_organization_reviews(
     search="",
     page=1,
     page_size=20,
+    sort_by="newest",
 ):
-    """Return paginated room and student reviews for one organization."""
+    """Return paginated reviews, organization-wide stats and filters."""
     review_type = (review_type or "ALL").upper()
     status_filter = (status_filter or "ALL").upper()
     allowed_types = {"ALL", "ROOM", "STUDENT"}
@@ -2007,6 +2216,16 @@ def get_organization_reviews(
         raise ValidationError({"page_size": "اندازه صفحه باید بین ۱ تا ۱۰۰ باشد."})
     if rating is not None and rating not in (1, 2, 3, 4, 5):
         raise ValidationError({"rating": "امتیاز باید بین ۱ تا ۵ باشد."})
+
+    sort_columns = {
+        "newest": "created_at DESC, id DESC, review_type",
+        "oldest": "created_at ASC, id ASC, review_type",
+        "highest": "rating DESC, created_at DESC, id DESC",
+        "lowest": "rating ASC, created_at DESC, id DESC",
+    }
+    sort_sql = sort_columns.get((sort_by or "newest").lower())
+    if sort_sql is None:
+        raise ValidationError({"sortBy": "مرتب‌سازی انتخاب‌شده معتبر نیست."})
 
     conditions = ["organization_id = %s"]
     params = [organization_id]
@@ -2040,6 +2259,28 @@ def get_organization_reviews(
 
     with connection.cursor() as cursor:
         cursor.execute(
+            cte_sql + """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(ROUND(AVG(rating)::numeric, 1), 0)::float AS average,
+                    COUNT(*) FILTER (WHERE status = 'PUBLISHED') AS published,
+                    COUNT(*) FILTER (WHERE status = 'PENDING') AS pending,
+                    COUNT(*) FILTER (WHERE status = 'HIDDEN') AS hidden
+                FROM review_rows
+                WHERE organization_id = %s
+            """,
+            [organization_id],
+        )
+        stats_row = cursor.fetchone()
+        stats = {
+            "total": int(stats_row[0] or 0),
+            "average": float(stats_row[1] or 0),
+            "published": int(stats_row[2] or 0),
+            "pending": int(stats_row[3] or 0),
+            "hidden": int(stats_row[4] or 0),
+        }
+
+        cursor.execute(
             cte_sql + " SELECT COUNT(*) FROM review_rows " + where_sql,
             params,
         )
@@ -2071,8 +2312,8 @@ def get_organization_reviews(
                     block_id,
                     building_name
                 FROM review_rows
-            """ + where_sql + """
-                ORDER BY created_at DESC, id DESC, review_type
+            """ + where_sql + f"""
+                ORDER BY {sort_sql}
                 LIMIT %s OFFSET %s
             """,
             [*params, page_size, offset],
@@ -2082,6 +2323,7 @@ def get_organization_reviews(
 
     total_pages = (total_count + page_size - 1) // page_size
     return {
+        "stats": stats,
         "count": total_count,
         "page": page,
         "page_size": page_size,
@@ -2192,11 +2434,11 @@ from django.db import connection
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 
-def _get_active_student_organization(cursor, user_id):
-    """Resolve the authenticated student's verified active organization."""
+def _get_active_student_context(cursor, user_id):
+    """Resolve the student's active organization and manager-assigned gender."""
     cursor.execute(
         """
-        SELECT sr.organization_id
+        SELECT sr.organization_id, sp.gender
         FROM public.student_registry sr
         JOIN public.organizations o
             ON o.id = sr.organization_id
@@ -2205,6 +2447,8 @@ def _get_active_student_organization(cursor, user_id):
             ON u.id = sr.user_id
            AND u.role = 'STUDENT'
            AND u.is_active = TRUE
+        JOIN public.student_profiles sp
+            ON sp.user_id = u.id
         WHERE sr.user_id = %s
           AND sr.verification_status = 'VERIFIED'
           AND sr.claimed_at IS NOT NULL
@@ -2215,8 +2459,13 @@ def _get_active_student_organization(cursor, user_id):
     )
     row = cursor.fetchone()
     if row is None:
-        raise PermissionDenied("به اطلاعات نظرات این مجموعه دسترسی ندارید.")
-    return row[0]
+        raise PermissionDenied("به اطلاعات این بخش از مجموعه دسترسی ندارید.")
+    gender = (row[1] or "").upper()
+    if gender not in {"MALE", "FEMALE"}:
+        raise ValidationError({
+            "gender": "جنسیت حساب شما توسط مدیر مجموعه تعیین نشده است."
+        })
+    return row[0], gender
 
 
 def _validate_review_pagination(page, page_size):
@@ -2232,7 +2481,7 @@ def get_published_room_reviews(*, user_id, room_id, page=1, page_size=20):
     offset = (page - 1) * page_size
 
     with connection.cursor() as cursor:
-        organization_id = _get_active_student_organization(cursor, user_id)
+        organization_id, student_gender = _get_active_student_context(cursor, user_id)
 
         cursor.execute(
             """
@@ -2247,11 +2496,12 @@ def get_published_room_reviews(*, user_id, room_id, page=1, page_size=20):
             JOIN public.organizations o ON o.id = b.organization_id
             WHERE r.id = %s
               AND b.organization_id = %s
+              AND b.gender = %s
               AND r.is_active = TRUE
               AND b.is_active = TRUE
               AND o.is_active = TRUE
             """,
-            [room_id, organization_id],
+            [room_id, organization_id, student_gender],
         )
         room_row = cursor.fetchone()
         if room_row is None:
@@ -2290,8 +2540,10 @@ def get_published_room_reviews(*, user_id, room_id, page=1, page_size=20):
             WHERE review.status = 'PUBLISHED'
               AND review_room.id = %s
               AND review_block.organization_id = %s
+              AND review_block.gender = %s
+              AND UPPER(author_profile.gender) = review_block.gender
         """
-        base_params = [organization_id, room_id, organization_id]
+        base_params = [organization_id, room_id, organization_id, student_gender]
 
         cursor.execute(
             "SELECT COUNT(*), "
@@ -2368,17 +2620,13 @@ def get_published_room_reviews(*, user_id, room_id, page=1, page_size=20):
 def get_published_student_reviews(
     *, requester_user_id, target_student_user_id=None, page=1, page_size=20
 ):
-    """Return published reviews about a student visible within the same organization.
-
-    When target_student_user_id is omitted, the authenticated student's own
-    received reviews are returned.
-    """
+    """Return published reviews about a student visible in the requester's org/gender."""
     _validate_review_pagination(page, page_size)
     offset = (page - 1) * page_size
     target_student_user_id = target_student_user_id or requester_user_id
 
     with connection.cursor() as cursor:
-        organization_id = _get_active_student_organization(
+        organization_id, requester_gender = _get_active_student_context(
             cursor, requester_user_id
         )
 
@@ -2399,15 +2647,16 @@ def get_published_student_reviews(
                 SELECT registry.student_number, registry.organization_id
                 FROM public.student_registry registry
                 WHERE registry.user_id = target_user.id
+                  AND registry.organization_id = %s
                   AND registry.verification_status = 'VERIFIED'
                   AND registry.claimed_at IS NOT NULL
                 ORDER BY registry.claimed_at DESC, registry.id DESC
                 LIMIT 1
-            ) target_registry
-                ON target_registry.organization_id = %s
+            ) target_registry ON TRUE
             WHERE target_user.id = %s
+              AND UPPER(target_profile.gender) = %s
             """,
-            [organization_id, target_student_user_id],
+            [organization_id, target_student_user_id, requester_gender],
         )
         target_row = cursor.fetchone()
         if target_row is None:
@@ -2423,6 +2672,12 @@ def get_published_student_reviews(
                 ON author_profile.id = author_reservation.student_profile_id
             JOIN public.users author
                 ON author.id = author_profile.user_id
+            JOIN public.beds author_bed
+                ON author_bed.id = author_reservation.bed_id
+            JOIN public.rooms author_room
+                ON author_room.id = author_bed.room_id
+            JOIN public.blocks author_block
+                ON author_block.id = author_room.block_id
             JOIN public.bed_reservations target_reservation
                 ON target_reservation.id = review.reviewed_reservation_id
             JOIN public.student_profiles target_profile
@@ -2437,15 +2692,28 @@ def get_published_student_reviews(
                 SELECT registry.student_number
                 FROM public.student_registry registry
                 WHERE registry.user_id = author.id
-                  AND registry.organization_id = %s
+                  AND registry.organization_id = author_block.organization_id
                 ORDER BY registry.created_at DESC, registry.id DESC
                 LIMIT 1
             ) author_registry ON TRUE
             WHERE review.status = 'PUBLISHED'
               AND target_profile.id = %s
               AND target_block.organization_id = %s
+              AND author_block.organization_id = %s
+              AND target_block.gender = %s
+              AND author_block.gender = %s
+              AND UPPER(target_profile.gender) = %s
+              AND UPPER(author_profile.gender) = %s
         """
-        base_params = [organization_id, target_profile_id, organization_id]
+        base_params = [
+            target_profile_id,
+            organization_id,
+            organization_id,
+            requester_gender,
+            requester_gender,
+            requester_gender,
+            requester_gender,
+        ]
 
         cursor.execute(
             "SELECT COUNT(*), "
@@ -2472,9 +2740,24 @@ def get_published_student_reviews(
                 author.first_name AS author_first_name,
                 author.last_name AS author_last_name,
                 author_registry.student_number,
-                target_room.id AS room_id,
-                target_room.room_number,
-                target_block.name AS building_name
+                author_reservation.end_date AS author_end_date,
+                target_reservation.end_date AS target_end_date,
+                author_room.id AS author_room_id,
+                author_room.room_number AS author_room_number,
+                author_room.floor_number AS author_floor_number,
+                author_block.name AS author_building_name,
+                target_room.id AS target_room_id,
+                target_room.room_number AS target_room_number,
+                target_room.floor_number AS target_floor_number,
+                target_block.name AS target_building_name,
+                CASE
+                    WHEN author_room.id <> target_room.id THEN 'FLOOR_MATE'
+                    WHEN (
+                        (author_reservation.end_date IS NOT NULL AND author_reservation.end_date <= CURRENT_DATE)
+                        OR (target_reservation.end_date IS NOT NULL AND target_reservation.end_date <= CURRENT_DATE)
+                    ) THEN 'FORMER_ROOMMATE'
+                    ELSE 'ROOMMATE'
+                END AS relationship_type
             """ + base_from + """
             ORDER BY review.created_at DESC, review.id DESC
             LIMIT %s OFFSET %s
@@ -2492,6 +2775,7 @@ def get_published_student_reviews(
                 "rating": item["rating"],
                 "comment": item["comment"],
                 "created_at": item["created_at"],
+                "relationship_type": item["relationship_type"],
                 "author": {
                     "user_id": item["author_user_id"],
                     "first_name": item["author_first_name"],
@@ -2499,9 +2783,14 @@ def get_published_student_reviews(
                     "student_number": item["student_number"],
                 },
                 "room": {
-                    "id": item["room_id"],
-                    "room_number": item["room_number"],
-                    "building_name": item["building_name"],
+                    "id": item["author_room_id"],
+                    "room_number": item["author_room_number"],
+                    "floor_number": item["author_floor_number"],
+                    "building_name": item["author_building_name"],
+                    "target_room_id": item["target_room_id"],
+                    "target_room_number": item["target_room_number"],
+                    "target_floor_number": item["target_floor_number"],
+                    "target_building_name": item["target_building_name"],
                 },
             })
 
@@ -2516,13 +2805,7 @@ def get_published_student_reviews(
         "summary": {
             "total_reviews": total_count,
             "average_rating": average,
-            "rating_distribution": {
-                1: one,
-                2: two,
-                3: three,
-                4: four,
-                5: five,
-            },
+            "rating_distribution": {1: one, 2: two, 3: three, 4: four, 5: five},
         },
         "count": total_count,
         "page": page,

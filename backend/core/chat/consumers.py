@@ -1,5 +1,6 @@
 import json
 import logging
+from urllib.parse import parse_qs
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
@@ -37,6 +38,10 @@ class StudentRoomChatConsumer(AsyncJsonWebsocketConsumer):
             await self.close(code=4403 if auth_error != "invalid_token" else 4401)
             return
 
+        query_params = parse_qs(
+            self.scope.get("query_string", b"").decode("utf-8", errors="ignore")
+        )
+        self.frontend_protocol = query_params.get("protocol", [None])[0] == "frontend"
         self.user_id = user.id
 
         try:
@@ -115,12 +120,66 @@ class StudentRoomChatConsumer(AsyncJsonWebsocketConsumer):
         )
 
     async def chat_message(self, event):
+        message = _json_safe(event["message"])
+
+        if self.frontend_protocol:
+            sender_id = int(message["sender_user_id"])
+            full_name = " ".join(
+                part for part in (
+                    message.get("sender_first_name"),
+                    message.get("sender_last_name"),
+                ) if part
+            ).strip()
+            avatar_url = self._absolute_media_url(
+                message.get("sender_profile_image")
+            )
+            await self.send_json(
+                {
+                    "type": "message.created",
+                    "message": {
+                        "id": int(message["id"]),
+                        "content": message["content"],
+                        "createdAt": message["created_at"],
+                        "sender": {
+                            "id": sender_id,
+                            "fullName": full_name,
+                            "avatarUrl": avatar_url,
+                        },
+                        "isMine": sender_id == int(self.user_id),
+                    },
+                }
+            )
+            return
+
+        # Preserve the previously tested legacy event for Postman/old clients.
         await self.send_json(
             {
                 "type": "message",
-                "message": _json_safe(event["message"]),
+                "message": message,
             }
         )
+
+    def _absolute_media_url(self, image_path):
+        if not image_path:
+            return None
+        image_path = str(image_path)
+        if image_path.startswith(("http://", "https://")):
+            return image_path
+        from django.core.files.storage import default_storage
+        from urllib.parse import urlunsplit
+
+        relative_url = default_storage.url(image_path)
+        if relative_url.startswith(("http://", "https://")):
+            return relative_url
+        if not relative_url.startswith("/"):
+            relative_url = "/" + relative_url
+        headers = dict(self.scope.get("headers", []))
+        host = headers.get(b"host", b"").decode("latin1")
+        if not host:
+            server = self.scope.get("server")
+            host = f"{server[0]}:{server[1]}" if server else "localhost"
+        scheme = "https" if self.scope.get("scheme") == "wss" else "http"
+        return urlunsplit((scheme, host, relative_url, "", ""))
 
     async def _send_error(self, code, message):
         await self.send_json(

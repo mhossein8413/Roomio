@@ -11,6 +11,7 @@ from interactions.services import (
     create_relocation_request,
     get_student_relocation_requests,
     respond_to_relocation_request,
+    cancel_student_relocation_request,
     get_organization_relocation_requests,
     review_relocation_request,
     create_room_review,
@@ -35,9 +36,359 @@ from .serializers import (
 
 logger = logging.getLogger(__name__)
 
+def _iso_value(value):
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def _timestamp_millis(value):
+    if value is None:
+        return None
+    return int(value.timestamp() * 1000)
+
+
+def _review_status_contract(value):
+    return (value or "pending").lower()
+
+
+def _review_type_contract(value):
+    return "room" if (value or "").upper() == "ROOM" else "person"
+
+
+def _admin_review_contract(item):
+    """Project database review rows into the admin frontend Review union."""
+    result = {
+        "id": int(item["id"]),
+        "type": _review_type_contract(item.get("review_type")),
+        "studentName": " ".join(
+            part for part in (
+                item.get("student_first_name"),
+                item.get("student_last_name"),
+            ) if part
+        ),
+        "studentNumber": item.get("student_number") or "",
+        "rating": int(item["rating"]),
+        "comment": item.get("comment") or "",
+        "createdAt": _iso_value(item.get("created_at")),
+        "status": _review_status_contract(item.get("status")),
+        "roomNumber": str(item.get("room_number") or ""),
+        "buildingName": item.get("building_name") or "",
+    }
+    if item.get("target_student_user_id") is not None:
+        result["targetStudentName"] = " ".join(
+            part for part in (
+                item.get("target_student_first_name"),
+                item.get("target_student_last_name"),
+            ) if part
+        )
+        result["targetStudentNumber"] = item.get("target_student_number") or ""
+    if item.get("moderation_note"):
+        result["moderationNote"] = item["moderation_note"]
+    return result
+
+
+def _room_review_created_contract(item):
+    room = item.get("room") or {}
+    return {
+        "id": int(item["id"]),
+        "rating": int(item["rating"]),
+        "comment": item.get("comment") or "",
+        "status": _review_status_contract(item.get("status")),
+        "createdAt": _iso_value(item.get("created_at")),
+        "reservationId": item.get("reservation_id"),
+        "room": {
+            "id": room.get("room_id"),
+            "roomNumber": room.get("room_number"),
+            "floor": room.get("floor_number"),
+            "bedId": room.get("bed_id"),
+            "bedNumber": room.get("bed_number"),
+            "blockId": room.get("block_id"),
+            "buildingName": room.get("building"),
+            "organizationId": room.get("organization_id"),
+        },
+    }
+
+
+def _student_review_created_contract(item):
+    room = item.get("room") or {}
+    reviewer = item.get("reviewer") or {}
+    reviewed = item.get("reviewed_student") or {}
+    relation = (item.get("relationship_type") or "ROOMMATE").upper()
+    relation_contract = {
+        "ROOMMATE": "roommate",
+        "FORMER_ROOMMATE": "former-roommate",
+        "FLOOR_MATE": "floor-mate",
+    }.get(relation, "roommate")
+    return {
+        "id": int(item["id"]),
+        "rating": int(item["rating"]),
+        "comment": item.get("comment") or "",
+        "status": _review_status_contract(item.get("status")),
+        "createdAt": _iso_value(item.get("created_at")),
+        "relationshipType": relation_contract,
+        "reviewer": {
+            "id": reviewer.get("user_id"),
+            "fullName": " ".join(
+                part for part in (reviewer.get("first_name"), reviewer.get("last_name")) if part
+            ),
+        },
+        "targetStudent": {
+            "id": reviewed.get("user_id"),
+            "fullName": " ".join(
+                part for part in (reviewed.get("first_name"), reviewed.get("last_name")) if part
+            ),
+        },
+        "context": {
+            "type": relation_contract,
+            "roomNumber": room.get("room_number"),
+            "targetRoomNumber": room.get("target_room_number"),
+            "floor": room.get("floor_number"),
+            "buildingName": room.get("building"),
+        },
+    }
+
+
+def _student_received_reviews_contract(result):
+    summary = result.get("summary") or {}
+    reviews = []
+    for item in result.get("reviews", []):
+        author = item.get("author") or {}
+        room = item.get("room") or {}
+        relation = (item.get("relationship_type") or "ROOMMATE").upper()
+        relation_contract = {
+            "ROOMMATE": "roommate",
+            "FORMER_ROOMMATE": "former-roommate",
+            "FLOOR_MATE": "floor-mate",
+        }.get(relation, "roommate")
+        if relation_contract == "floor-mate":
+            title = "هم‌طبقه‌ای"
+            description = f"طبقه {room.get('floor_number')} · {room.get('building_name') or ''}".strip(" ·")
+        elif relation_contract == "former-roommate":
+            title = "هم‌اتاقی سابق"
+            description = f"اتاق {room.get('room_number')} · {room.get('building_name') or ''}".strip(" ·")
+        else:
+            title = "هم‌اتاقی"
+            description = f"اتاق {room.get('room_number')} · {room.get('building_name') or ''}".strip(" ·")
+        reviews.append({
+            "id": int(item["id"]),
+            "rating": int(item["rating"]),
+            "comment": item.get("comment") or "",
+            "createdAt": _iso_value(item.get("created_at")),
+            "author": {
+                "id": int(author.get("user_id") or 0),
+                "fullName": " ".join(
+                    part for part in (author.get("first_name"), author.get("last_name")) if part
+                ),
+                "avatarUrl": None,
+            },
+            "context": {
+                "type": relation_contract,
+                "title": title,
+                "description": description,
+            },
+        })
+    student = result.get("student") or {}
+    distribution = summary.get("rating_distribution") or {}
+    return {
+        "student": {
+            "id": student.get("user_id"),
+            "firstName": student.get("first_name"),
+            "lastName": student.get("last_name"),
+            "studentNumber": student.get("student_number"),
+        },
+        "stats": {
+            "averageRating": float(summary.get("average_rating") or 0),
+            "totalReviews": int(summary.get("total_reviews") or 0),
+            "ratingDistribution": {
+                "1": int(distribution.get(1, distribution.get("1", 0)) or 0),
+                "2": int(distribution.get(2, distribution.get("2", 0)) or 0),
+                "3": int(distribution.get(3, distribution.get("3", 0)) or 0),
+                "4": int(distribution.get(4, distribution.get("4", 0)) or 0),
+                "5": int(distribution.get(5, distribution.get("5", 0)) or 0),
+            },
+        },
+        "count": result.get("count", 0),
+        "page": result.get("page", 1),
+        "pageSize": result.get("page_size", 20),
+        "totalPages": result.get("total_pages", 0),
+        "nextPage": result.get("next_page"),
+        "previousPage": result.get("previous_page"),
+        "reviews": reviews,
+    }
+
+
+def _published_room_reviews_contract(result):
+    room = result.get("room") or {}
+    summary = result.get("summary") or {}
+    distribution = summary.get("rating_distribution") or {}
+    reviews = []
+    for item in result.get("reviews", []):
+        author = item.get("author") or {}
+        full_name = " ".join(
+            part for part in (author.get("first_name"), author.get("last_name")) if part
+        )
+        reviews.append({
+            "id": str(item["id"]),
+            "name": full_name,
+            "role": "ساکن اتاق",
+            "avatar": None,
+            "text": item.get("comment") or "",
+            "date": _iso_value(item.get("created_at")),
+            "rating": float(item.get("rating") or 0),
+        })
+    return {
+        "room": {
+            "id": room.get("id"),
+            "roomNumber": room.get("room_number"),
+            "floor": room.get("floor_number"),
+            "blockId": room.get("block_id"),
+            "buildingName": room.get("building_name"),
+        },
+        "stats": {
+            "totalReviews": int(summary.get("total_reviews") or 0),
+            "averageRating": float(summary.get("average_rating") or 0),
+            "ratingDistribution": {
+                "1": int(distribution.get(1, distribution.get("1", 0)) or 0),
+                "2": int(distribution.get(2, distribution.get("2", 0)) or 0),
+                "3": int(distribution.get(3, distribution.get("3", 0)) or 0),
+                "4": int(distribution.get(4, distribution.get("4", 0)) or 0),
+                "5": int(distribution.get(5, distribution.get("5", 0)) or 0),
+            },
+        },
+        "count": result.get("count", 0),
+        "page": result.get("page", 1),
+        "pageSize": result.get("page_size", 20),
+        "totalPages": result.get("total_pages", 0),
+        "nextPage": result.get("next_page"),
+        "previousPage": result.get("previous_page"),
+        "reviews": reviews,
+    }
+
+
+def _admin_reviews_contract(result):
+    return {
+        "stats": result.get("stats") or {
+            "total": result.get("count", 0),
+            "average": 0,
+            "published": 0,
+            "pending": 0,
+            "hidden": 0,
+        },
+        "count": result.get("count", 0),
+        "page": result.get("page", 1),
+        "pageSize": result.get("page_size", 20),
+        "totalPages": result.get("total_pages", 0),
+        "nextPage": result.get("next_page"),
+        "previousPage": result.get("previous_page"),
+        "reviews": [_admin_review_contract(item) for item in result.get("reviews", [])],
+    }
+
+
+def _frontend_relocation_status(item):
+    raw_status = (item.get("status") or "").upper()
+    if raw_status == "WAITING_STUDENT":
+        return "waiting_student"
+    if raw_status == "PENDING":
+        if (item.get("target_student_response") or "").upper() == "ACCEPTED":
+            return "pending_admin"
+        return "pending"
+    return {
+        "APPROVED": "approved",
+        "REJECTED": "rejected",
+        "CANCELLED": "cancelled",
+    }.get(raw_status, raw_status.lower())
+
+
+def _student_relocation_contract(item, *, direction=None):
+    requester = item.get("requester") or {}
+    current = item.get("current_location") or {}
+    target = item.get("target_location") or {}
+
+    return {
+        "id": int(item["id"]),
+        "direction": (direction or item.get("direction") or "SENT").lower(),
+        "status": _frontend_relocation_status(item),
+        "targetBedStatus": "occupied" if item.get("target_reservation_id") else "available",
+        "student": {
+            "id": int(requester.get("user_id") or 0),
+            "name": " ".join(
+                part for part in (
+                    requester.get("first_name"),
+                    requester.get("last_name"),
+                ) if part
+            ).strip(),
+            "studentNumber": requester.get("student_number") or "",
+            "avatar": requester.get("avatar"),
+        },
+        "currentLocation": {
+            "bedId": current.get("bed_id"),
+            "building": current.get("building") or "",
+            "roomNumber": str(current.get("room_number") or ""),
+            "floor": current.get("floor_number"),
+            "bedLabel": f"تخت {current.get('bed_number') or ''}".strip(),
+        },
+        "targetLocation": {
+            "bedId": target.get("bed_id"),
+            "building": target.get("building") or "",
+            "roomNumber": str(target.get("room_number") or ""),
+            "floor": target.get("floor_number"),
+            "bedLabel": f"تخت {target.get('bed_number') or ''}".strip(),
+        },
+        "description": item.get("reason") or "",
+        "createdAt": _iso_value(item.get("created_at")),
+        "updatedAt": _iso_value(item.get("updated_at")),
+        "requestedMoveDate": _iso_value(item.get("requested_move_date")),
+        "adminNote": item.get("decision_note"),
+        "targetStudentNote": item.get("target_student_note"),
+        "targetStudentResponse": (item.get("target_student_response") or "").lower(),
+    }
+
+
+def _admin_relocation_contract(item):
+    requester = item.get("requester") or {}
+    current = item.get("current_location") or {}
+    target = item.get("target_location") or {}
+    name = " ".join(
+        part for part in (
+            requester.get("first_name"),
+            requester.get("last_name"),
+        ) if part
+    ).strip()
+    return {
+        "id": int(item["id"]),
+        "student": {
+            "id": int(requester.get("user_id") or 0),
+            "name": name,
+            "studentNumber": requester.get("student_number") or "",
+            "phone": requester.get("phone_number") or "",
+            "avatar": requester.get("avatar"),
+        },
+        "currentRoom": {
+            "building": current.get("building") or "",
+            "roomNumber": str(current.get("room_number") or ""),
+            "floor": current.get("floor_number"),
+            "bedNumber": current.get("bed_number"),
+        },
+        "targetRoom": {
+            "building": target.get("building") or "",
+            "roomNumber": str(target.get("room_number") or ""),
+            "floor": target.get("floor_number"),
+            "bedNumber": target.get("bed_number"),
+        },
+        "reason": item.get("reason") or "",
+        "description": item.get("reason") or "",
+        "status": (item.get("status") or "").lower(),
+        "adminNote": item.get("decision_note"),
+        "targetStudentNote": item.get("target_student_note"),
+        "createdAt": _timestamp_millis(item.get("created_at")),
+        "reviewedAt": _timestamp_millis(item.get("reviewed_at")),
+    }
+
+
 
 class StudentRelocationRequestListCreateView(APIView):
-    """List the student's relocation requests and create a new request."""
+    """List and create relocation requests for the authenticated student."""
 
     permission_classes = [IsStudent]
 
@@ -65,12 +416,22 @@ class StudentRelocationRequestListCreateView(APIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
+        requests = [
+            _student_relocation_contract(item)
+            for item in result["relocation_requests"]
+        ]
         return Response(
             {
                 "success": True,
                 "message": "درخواست‌های جابه‌جایی با موفقیت دریافت شدند.",
                 "code": "relocation_requests_retrieved",
-                **result,
+                "count": result["count"],
+                "page": result["page"],
+                "pageSize": result["page_size"],
+                "totalPages": result["total_pages"],
+                "nextPage": result["next_page"],
+                "previousPage": result["previous_page"],
+                "requests": requests,
             },
             status=status.HTTP_200_OK,
         )
@@ -80,7 +441,7 @@ class StudentRelocationRequestListCreateView(APIView):
         serializer.is_valid(raise_exception=True)
 
         try:
-            relocation_request = create_relocation_request(
+            item = create_relocation_request(
                 user_id=request.user.id,
                 data=serializer.validated_data,
             )
@@ -100,7 +461,7 @@ class StudentRelocationRequestListCreateView(APIView):
                 "success": True,
                 "message": "درخواست جابه‌جایی با موفقیت ثبت شد.",
                 "code": "relocation_request_created",
-                "relocation_request": relocation_request,
+                "request": _student_relocation_contract(item, direction="sent"),
             },
             status=status.HTTP_201_CREATED,
         )
@@ -117,7 +478,7 @@ class StudentRelocationRequestRespondView(APIView):
         data = serializer.validated_data
 
         try:
-            relocation_request = respond_to_relocation_request(
+            item = respond_to_relocation_request(
                 user_id=request.user.id,
                 relocation_request_id=relocation_request_id,
                 response=data["response"],
@@ -144,14 +505,47 @@ class StudentRelocationRequestRespondView(APIView):
                 "success": True,
                 "message": message,
                 "code": "relocation_request_responded",
-                "relocation_request": relocation_request,
+                "request": _student_relocation_contract(item, direction="received"),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class StudentRelocationRequestCancelView(APIView):
+    """Cancel a request created by the authenticated student."""
+
+    permission_classes = [IsStudent]
+
+    def post(self, request, relocation_request_id):
+        try:
+            item = cancel_student_relocation_request(
+                user_id=request.user.id,
+                relocation_request_id=relocation_request_id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while cancelling a student relocation request.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در لغو درخواست جابه‌جایی.",
+                    "code": "relocation_request_cancellation_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "درخواست جابه‌جایی با موفقیت لغو شد.",
+                "code": "relocation_request_cancelled",
+                "request": _student_relocation_contract(item, direction="sent"),
             },
             status=status.HTTP_200_OK,
         )
 
 
 class OrganizationRelocationRequestListView(APIView):
-    """List relocation requests for the authenticated admin's organization."""
+    """List relocation requests requiring or having had an admin decision."""
 
     permission_classes = [IsOrganizationAdmin]
 
@@ -168,6 +562,7 @@ class OrganizationRelocationRequestListView(APIView):
                 status_filter=filters["status"],
                 page=filters["page"],
                 page_size=filters["page_size"],
+                search=filters.get("search", ""),
             )
         except DatabaseError:
             logger.exception("Database error while listing organization relocation requests.")
@@ -180,19 +575,29 @@ class OrganizationRelocationRequestListView(APIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
+        transfers = [
+            _admin_relocation_contract(item)
+            for item in result["relocation_requests"]
+        ]
         return Response(
             {
                 "success": True,
                 "message": "درخواست‌های جابه‌جایی مجموعه با موفقیت دریافت شدند.",
                 "code": "organization_relocation_requests_retrieved",
-                **result,
+                "count": result["count"],
+                "page": result["page"],
+                "pageSize": result["page_size"],
+                "totalPages": result["total_pages"],
+                "nextPage": result["next_page"],
+                "previousPage": result["previous_page"],
+                "transfers": transfers,
             },
             status=status.HTTP_200_OK,
         )
 
 
 class OrganizationRelocationRequestReviewView(APIView):
-    """Allow an organization admin to approve or reject a pending relocation."""
+    """Allow the organization admin to approve or reject a relocation request."""
 
     permission_classes = [IsOrganizationAdmin]
 
@@ -202,7 +607,7 @@ class OrganizationRelocationRequestReviewView(APIView):
         data = serializer.validated_data
 
         try:
-            relocation_request = review_relocation_request(
+            item = review_relocation_request(
                 organization_id=organization_id,
                 relocation_request_id=relocation_request_id,
                 actor_user_id=request.user.id,
@@ -230,7 +635,7 @@ class OrganizationRelocationRequestReviewView(APIView):
                 "success": True,
                 "message": message,
                 "code": "organization_relocation_request_reviewed",
-                "relocation_request": relocation_request,
+                "transfer": _admin_relocation_contract(item),
             },
             status=status.HTTP_200_OK,
         )
@@ -266,7 +671,7 @@ class StudentRoomReviewCreateView(APIView):
                 "success": True,
                 "message": "نظر شما با موفقیت ثبت شد و پس از بررسی مدیر منتشر خواهد شد.",
                 "code": "room_review_created",
-                "review": review,
+                "review": _room_review_created_contract(review),
             },
             status=status.HTTP_201_CREATED,
         )
@@ -302,7 +707,7 @@ class StudentReviewCreateView(APIView):
                 "success": True,
                 "message": "نظر شما با موفقیت ثبت شد و پس از بررسی مدیر منتشر خواهد شد.",
                 "code": "student_review_created",
-                "review": review,
+                "review": _student_review_created_contract(review),
             },
             status=status.HTTP_201_CREATED,
         )
@@ -329,6 +734,7 @@ class OrganizationReviewListView(APIView):
                 search=filters.get("search", ""),
                 page=filters["page"],
                 page_size=filters["page_size"],
+                sort_by=filters["sort_by"],
             )
         except DatabaseError:
             logger.exception("Database error while listing organization reviews.")
@@ -346,7 +752,7 @@ class OrganizationReviewListView(APIView):
                 "success": True,
                 "message": "فهرست نظرات مجموعه با موفقیت دریافت شد.",
                 "code": "organization_reviews_retrieved",
-                **result,
+                **_admin_reviews_contract(result),
             },
             status=status.HTTP_200_OK,
         )
@@ -365,7 +771,7 @@ class OrganizationReviewModerationView(APIView):
         try:
             review = update_review_moderation(
                 organization_id=organization_id,
-                review_type=review_type,
+                review_type={"room": "ROOM", "person": "STUDENT"}.get(review_type.lower(), review_type),
                 review_id=review_id,
                 status=data["status"],
                 actor_user_id=request.user.id,
@@ -387,7 +793,7 @@ class OrganizationReviewModerationView(APIView):
                 "success": True,
                 "message": "وضعیت نظر با موفقیت به‌روزرسانی شد.",
                 "code": "review_moderation_updated",
-                "review": review,
+                "review": _admin_review_contract(review) if review else None,
             },
             status=status.HTTP_200_OK,
         )
@@ -426,7 +832,7 @@ class StudentPublishedRoomReviewsView(APIView):
                 "success": True,
                 "message": "نظرات منتشرشده اتاق با موفقیت دریافت شدند.",
                 "code": "published_room_reviews_retrieved",
-                **result,
+                **_published_room_reviews_contract(result),
             },
             status=status.HTTP_200_OK,
         )
@@ -464,7 +870,7 @@ class StudentMyPublishedReviewsView(APIView):
                 "success": True,
                 "message": "نظرات منتشرشده درباره شما با موفقیت دریافت شدند.",
                 "code": "my_published_reviews_retrieved",
-                **result,
+                **_student_received_reviews_contract(result),
             },
             status=status.HTTP_200_OK,
         )
@@ -503,7 +909,7 @@ class StudentPublishedReviewsByStudentView(APIView):
                 "success": True,
                 "message": "نظرات منتشرشده دانشجو با موفقیت دریافت شدند.",
                 "code": "student_published_reviews_retrieved",
-                **result,
+                **_student_received_reviews_contract(result),
             },
             status=status.HTTP_200_OK,
         )

@@ -53,6 +53,9 @@ urlpatterns = [
     # Interactions API
     path("interactions/", include("interactions.urls")),
 
+    # Frontend-compatible current-room chat API paths.
+    path("api/me/room/chat/", include("chat.compat_urls")),
+
     path("chat/", include("chat.urls")),
 ]
 

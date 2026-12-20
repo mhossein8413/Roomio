@@ -421,3 +421,8 @@ def send_student_chat_message(*, user_id, content):
         "conversation_id": conversation_id,
         "message": message,
     }
+
+
+# Frontend-compatible cursor pagination. Kept in this module so callers use
+# one stable service import regardless of the internal adapter file.
+from chat.services_cursor import get_student_chat_messages_cursor  # noqa: E402

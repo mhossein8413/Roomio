@@ -3,6 +3,7 @@ from django.urls import path
 from .views import (
     StudentRelocationRequestListCreateView,
     StudentRelocationRequestRespondView,
+    StudentRelocationRequestCancelView,
     OrganizationRelocationRequestListView,
     OrganizationRelocationRequestReviewView,
     StudentRoomReviewCreateView,
@@ -39,6 +40,11 @@ urlpatterns = [
         "relocation-requests/<int:relocation_request_id>/respond/",
         StudentRelocationRequestRespondView.as_view(),
         name="student-relocation-request-respond",
+    ),
+    path(
+        "relocation-requests/<int:relocation_request_id>/cancel/",
+        StudentRelocationRequestCancelView.as_view(),
+        name="student-relocation-request-cancel",
     ),
     path(
         "room-reviews/",
