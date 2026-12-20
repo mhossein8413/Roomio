@@ -4,18 +4,34 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from tenants.permissions import IsOrganizationAdmin
-from dormitories.services import create_block , get_organization_blocks , create_room , create_bed, get_room_beds
-from .serializers import BlockCreateSerializer, RoomCreateSerializer, BedCreateSerializer, StudentRoomListQuerySerializer
-from rest_framework.exceptions import NotFound
 from students.permissions import IsStudent
 from dormitories.services import (
-    get_student_rooms,
-    get_student_room_detail,
     create_block,
     get_organization_blocks,
+    get_organization_block_detail,
+    update_organization_block,
+    delete_organization_block,
+    set_existing_block_gender,
     create_room,
-    create_bed,get_room_beds
+    create_bed,
+    get_room_beds,
+    get_student_rooms,
+    get_student_room_detail,
+    get_organization_block_rooms,
+    get_organization_room_detail,
+    update_organization_room,
+    delete_organization_room,
 )
+from .serializers import (
+    BlockCreateSerializer,
+    BlockUpdateSerializer,
+    BlockGenderSetSerializer,
+    RoomCreateSerializer,
+    BedCreateSerializer,
+    StudentRoomListQuerySerializer,
+    RoomUpdateSerializer,
+)
+from rest_framework.exceptions import NotFound
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +113,148 @@ class BlockCreateView(APIView):
         )
 
 
+class OrganizationBlockDetailView(APIView):
+    """Retrieve, edit and safely deactivate a block for its organization admin."""
+
+    permission_classes = [IsOrganizationAdmin]
+
+    def get(self, request, organization_id, block_id):
+        try:
+            block = get_organization_block_detail(
+                organization_id=organization_id,
+                block_id=block_id,
+                actor_user_id=request.user.id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while retrieving organization block detail.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت جزئیات بلوک.",
+                    "code": "organization_block_retrieval_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "جزئیات بلوک با موفقیت دریافت شد.",
+                "code": "organization_block_retrieved",
+                "block": block,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def patch(self, request, organization_id, block_id):
+        serializer = BlockUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        try:
+            block = update_organization_block(
+                organization_id=organization_id,
+                block_id=block_id,
+                actor_user_id=request.user.id,
+                data=serializer.validated_data,
+            )
+        except DatabaseError:
+            logger.exception("Database error while updating organization block.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در ویرایش بلوک.",
+                    "code": "organization_block_update_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "اطلاعات بلوک با موفقیت ویرایش شد.",
+                "code": "organization_block_updated",
+                "block": block,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def delete(self, request, organization_id, block_id):
+        try:
+            result = delete_organization_block(
+                organization_id=organization_id,
+                block_id=block_id,
+                actor_user_id=request.user.id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while deactivating organization block.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در غیرفعال‌سازی بلوک.",
+                    "code": "organization_block_deactivation_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": (
+                    "بلوک قبلاً غیرفعال شده است."
+                    if result["alreadyDeleted"]
+                    else "بلوک با موفقیت غیرفعال شد."
+                ),
+                "code": (
+                    "organization_block_already_inactive"
+                    if result["alreadyDeleted"]
+                    else "organization_block_deactivated"
+                ),
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationBlockGenderSetView(APIView):
+    """Set gender exactly once for a legacy block without an assigned gender."""
+
+    permission_classes = [IsOrganizationAdmin]
+
+    def post(self, request, organization_id, block_id):
+        serializer = BlockGenderSetSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            result = set_existing_block_gender(
+                organization_id=organization_id,
+                block_id=block_id,
+                actor_user_id=request.user.id,
+                gender=serializer.validated_data["gender"],
+            )
+        except DatabaseError:
+            logger.exception("Database error while assigning legacy block gender.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در تعیین جنسیت بلوک.",
+                    "code": "block_gender_assignment_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": (
+                    "جنسیت بلوک قبلاً با همین مقدار تعیین شده است."
+                    if result["already_assigned"]
+                    else "جنسیت بلوک با موفقیت تعیین شد و قابل تغییر نیست."
+                ),
+                "code": (
+                    "block_gender_already_assigned"
+                    if result["already_assigned"]
+                    else "block_gender_assigned"
+                ),
+                "block": result,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class RoomCreateView(APIView):
     """
     Create a room inside a block belonging to an organization.
@@ -104,6 +262,33 @@ class RoomCreateView(APIView):
     """
 
     permission_classes = [IsOrganizationAdmin]
+
+    def get(self, request, organization_id, block_id):
+        try:
+            result = get_organization_block_rooms(
+                organization_id=organization_id,
+                block_id=block_id,
+                actor_user_id=request.user.id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while listing organization block rooms.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت اتاق‌های بلوک.",
+                    "code": "organization_rooms_retrieval_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "فهرست اتاق‌های بلوک با موفقیت دریافت شد.",
+                "code": "organization_rooms_retrieved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     def post(self, request, organization_id, block_id):
 
@@ -143,6 +328,107 @@ class RoomCreateView(APIView):
                 "room": room,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+
+class OrganizationRoomDetailView(APIView):
+    """Retrieve, edit and safely deactivate a room for its organization admin."""
+
+    permission_classes = [IsOrganizationAdmin]
+
+    def get(self, request, organization_id, block_id, room_id):
+        try:
+            room = get_organization_room_detail(
+                organization_id=organization_id,
+                block_id=block_id,
+                room_id=room_id,
+                actor_user_id=request.user.id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while retrieving organization room detail.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت جزئیات اتاق.",
+                    "code": "organization_room_retrieval_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "جزئیات اتاق با موفقیت دریافت شد.",
+                "code": "organization_room_retrieved",
+                "room": room,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def patch(self, request, organization_id, block_id, room_id):
+        serializer = RoomUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        try:
+            room = update_organization_room(
+                organization_id=organization_id,
+                block_id=block_id,
+                room_id=room_id,
+                actor_user_id=request.user.id,
+                data=serializer.validated_data,
+            )
+        except DatabaseError:
+            logger.exception("Database error while updating organization room.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در ویرایش اتاق.",
+                    "code": "organization_room_update_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "اطلاعات اتاق با موفقیت ویرایش شد.",
+                "code": "organization_room_updated",
+                "room": room,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def delete(self, request, organization_id, block_id, room_id):
+        try:
+            result = delete_organization_room(
+                organization_id=organization_id,
+                block_id=block_id,
+                room_id=room_id,
+                actor_user_id=request.user.id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while deleting organization room.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در حذف اتاق.",
+                    "code": "organization_room_delete_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": (
+                    "اتاق قبلاً غیرفعال شده است."
+                    if result["alreadyDeleted"]
+                    else "اتاق با موفقیت حذف شد."
+                ),
+                "code": (
+                    "organization_room_already_deleted"
+                    if result["alreadyDeleted"]
+                    else "organization_room_deleted"
+                ),
+                **result,
+            },
+            status=status.HTTP_200_OK,
         )
 
 class BedCreateView(APIView):

@@ -14,80 +14,79 @@ def _normalize_amenities(value):
     return value if isinstance(value, list) else []
 
 def create_block(*, organization_id, actor_user_id, data):
+    """Create a gender-specific block with code and floor metadata."""
     try:
         with transaction.atomic():
             with connection.cursor() as cursor:
-                # بررسی فعال بودن مجموعه و دسترسی مدیر محلی
-                cursor.execute("""
-                    SELECT o.id
-                    FROM public.organizations AS o
-                    JOIN public.organization_memberships AS om
-                        ON om.organization_id = o.id
-                    JOIN public.users AS u
-                        ON u.id = om.user_id
-                    WHERE o.id = %s
-                      AND o.is_active = TRUE
-                      AND om.user_id = %s
-                      AND om.is_active = TRUE
-                      AND om.membership_role = 'ADMIN'
-                      AND u.role = 'ORGANIZATION_ADMIN'
-                      AND u.is_active = TRUE
-                    FOR UPDATE OF o, om
-                """, [organization_id, actor_user_id])
-                if cursor.fetchone() is None:
-                    raise PermissionDenied(
-                        "شما دسترسی مدیریت فعال این مجموعه را ندارید."
-                    )
+                _lock_organization_admin(
+                    cursor,
+                    organization_id=organization_id,
+                    actor_user_id=actor_user_id,
+                )
+
                 name = data["name"].strip()
+                code = data["code"].strip()
+                floor_count = int(data["floors"])
                 description = data.get("description")
-                # بررسی تکراری نبودن نام بلوک در همان مجموعه
-                cursor.execute("""
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM public.blocks
-                        WHERE organization_id = %s
-                          AND LOWER(TRIM(name)) = LOWER(TRIM(%s))
-                    )
-                """, [organization_id, name])
-                if cursor.fetchone()[0]:
+                gender = str(data["gender"]).strip().upper()
+
+                if gender not in {"MALE", "FEMALE"}:
+                    raise ValidationError({
+                        "gender": "جنسیت بلوک باید MALE یا FEMALE باشد."
+                    })
+
+                cursor.execute(
+                    """
+                    SELECT
+                        EXISTS (
+                            SELECT 1 FROM public.blocks
+                            WHERE organization_id = %s
+                              AND LOWER(BTRIM(name)) = LOWER(BTRIM(%s))
+                        ),
+                        EXISTS (
+                            SELECT 1 FROM public.blocks
+                            WHERE organization_id = %s
+                              AND code IS NOT NULL
+                              AND LOWER(BTRIM(code)) = LOWER(BTRIM(%s))
+                        )
+                    """,
+                    [organization_id, name, organization_id, code],
+                )
+                duplicate_name, duplicate_code = cursor.fetchone()
+                if duplicate_name:
                     raise ValidationError({
                         "name": "بلوک دیگری با این نام در این مجموعه وجود دارد."
                     })
-                # ایجاد بلوک
-                cursor.execute("""
+                if duplicate_code:
+                    raise ValidationError({
+                        "code": "کد دیگری با این مقدار در این مجموعه ثبت شده است."
+                    })
+
+                cursor.execute(
+                    """
                     INSERT INTO public.blocks (
-                        organization_id,
-                        name,
-                        description,
-                        created_by
+                        organization_id, name, code, floor_count,
+                        description, gender, created_by
                     )
-                    VALUES (%s, %s, %s, %s)
-                    RETURNING
-                        id,
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    [
                         organization_id,
                         name,
+                        code,
+                        floor_count,
                         description,
-                        is_active,
-                        created_by,
-                        created_at,
-                        updated_at
-                """, [
-                    organization_id,
-                    name,
-                    description,
-                    actor_user_id
-                ])
-                row = cursor.fetchone()
-                return {
-                    "id": row[0],
-                    "organization_id": row[1],
-                    "name": row[2],
-                    "description": row[3],
-                    "is_active": row[4],
-                    "created_by": row[5],
-                    "created_at": row[6],
-                    "updated_at": row[7],
-                }
+                        gender,
+                        actor_user_id,
+                    ],
+                )
+                block_id = cursor.fetchone()[0]
+                return _organization_block_payload(
+                    cursor,
+                    organization_id=organization_id,
+                    block_id=block_id,
+                )
     except IntegrityError as exc:
         cause = getattr(exc, "__cause__", None)
         diagnostic = getattr(cause, "diag", None)
@@ -96,53 +95,507 @@ def create_block(*, organization_id, actor_user_id, data):
             raise ValidationError({
                 "name": "بلوک دیگری با این نام در این مجموعه وجود دارد."
             }) from exc
+        if constraint_name == "uq_blocks_org_code_ci":
+            raise ValidationError({
+                "code": "کد دیگری با این مقدار در این مجموعه ثبت شده است."
+            }) from exc
+        if constraint_name == "chk_blocks_gender":
+            raise ValidationError({
+                "gender": "جنسیت بلوک باید MALE یا FEMALE باشد."
+            }) from exc
         raise
 
+
+def _organization_block_payload(cursor, *, organization_id, block_id):
+    """Return the block contract consumed by the organization admin UI."""
+    cursor.execute(
+        """
+        SELECT
+            b.id,
+            b.organization_id,
+            b.name,
+            b.code,
+            b.floor_count,
+            b.description,
+            b.gender,
+            b.is_active,
+            b.created_by,
+            b.created_at,
+            b.updated_at,
+            (
+                SELECT COUNT(*)
+                FROM public.rooms r
+                WHERE r.block_id = b.id
+            ) AS total_rooms,
+            (
+                SELECT COUNT(*)
+                FROM public.rooms r
+                WHERE r.block_id = b.id AND r.is_active = TRUE
+            ) AS active_rooms,
+            (
+                SELECT COUNT(*)
+                FROM public.beds bd
+                JOIN public.rooms r ON r.id = bd.room_id
+                WHERE r.block_id = b.id AND bd.is_active = TRUE
+            ) AS active_beds,
+            (
+                SELECT COUNT(*)
+                FROM public.beds bd
+                JOIN public.rooms r ON r.id = bd.room_id
+                WHERE r.block_id = b.id
+                  AND bd.is_active = TRUE
+                  AND EXISTS (
+                      SELECT 1
+                      FROM public.bed_reservations br
+                      WHERE br.bed_id = bd.id
+                        AND br.status = 'APPROVED'
+                        AND br.start_date <= CURRENT_DATE
+                        AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+                  )
+            ) AS occupied_beds,
+            (
+                SELECT COUNT(*)
+                FROM public.beds bd
+                JOIN public.rooms r ON r.id = bd.room_id
+                WHERE r.block_id = b.id
+                  AND bd.is_active = TRUE
+                  AND EXISTS (
+                      SELECT 1
+                      FROM public.bed_reservations br
+                      WHERE br.bed_id = bd.id
+                        AND br.status = 'PENDING'
+                  )
+            ) AS pending_beds
+        FROM public.blocks b
+        WHERE b.id = %s AND b.organization_id = %s
+        """,
+        [block_id, organization_id],
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise NotFound("بلوک موردنظر در این مجموعه پیدا نشد.")
+
+    gender = row[6].lower() if row[6] else None
+    is_active = bool(row[7])
+    floors = int(row[4]) if row[4] is not None else None
+
+    # CamelCase fields match the existing frontend Building type.
+    return {
+    "id": str(row[0]),
+    "organizationId": str(row[1]),
+    "name": row[2],
+    "code": row[3],
+    "floors": floors,
+    "gender": gender,
+    "status": "active" if is_active else "inactive",
+    "description": row[5],
+    "isActive": is_active,
+    "totalRooms": int(row[11] or 0),
+    "activeRooms": int(row[12] or 0),
+    "capacity": int(row[13] or 0),
+    "occupied": int(row[14] or 0),
+    "pending": int(row[15] or 0),
+    "createdBy": row[8],
+    "createdAt": row[9],
+    "updatedAt": row[10],
+}
+
+
 def get_organization_blocks(*, organization_id):
-    """
-    Retrieve all blocks belonging to a specific organization.
-    Uses raw SQL without Django ORM.
-    """
+    """Retrieve active and inactive blocks belonging to one organization."""
     with connection.cursor() as cursor:
         cursor.execute(
             """
-            SELECT
-                id,
-                organization_id,
-                name,
-                description,
-                is_active,
-                created_by,
-                created_at,
-                updated_at
+            SELECT id
             FROM public.blocks
             WHERE organization_id = %s
             ORDER BY created_at DESC, id DESC
             """,
             [organization_id],
         )
-        rows = cursor.fetchall()
-        columns = [
-            column[0]
-            for column in cursor.description
-        ]
+        block_ids = [row[0] for row in cursor.fetchall()]
         blocks = [
-            dict(zip(columns, row))
-            for row in rows
+            _organization_block_payload(
+                cursor,
+                organization_id=organization_id,
+                block_id=block_id,
+            )
+            for block_id in block_ids
         ]
-    return {
-        "count": len(blocks),
-        "blocks": blocks,
-    }
+    return {"count": len(blocks), "blocks": blocks}
 
-def create_room(*, organization_id, block_id, actor_user_id, data):
-    """
-    ایجاد اتاق در یک بلوک، با بررسی دسترسی مدیر محلی.
-    """
+
+def get_organization_block_detail(*, organization_id, block_id, actor_user_id):
+    """Retrieve one block, only within the requesting admin's organization."""
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            _lock_organization_admin(
+                cursor,
+                organization_id=organization_id,
+                actor_user_id=actor_user_id,
+            )
+            return _organization_block_payload(
+                cursor,
+                organization_id=organization_id,
+                block_id=block_id,
+            )
+
+
+def update_organization_block(
+    *, organization_id, block_id, actor_user_id, data
+):
+    """Update block metadata without allowing its gender to change."""
+    allowed_fields = {"name", "code", "floors", "description"}
+    updates = {key: value for key, value in data.items() if key in allowed_fields}
+    if not updates:
+        raise ValidationError("حداقل یک فیلد مجاز برای ویرایش بلوک ارسال کنید.")
+
     try:
         with transaction.atomic():
             with connection.cursor() as cursor:
-                # بررسی فعال بودن سازمان و عضویت مدیر محلی
+                _lock_organization_admin(
+                    cursor,
+                    organization_id=organization_id,
+                    actor_user_id=actor_user_id,
+                )
+                cursor.execute(
+                    """
+                    SELECT id, name, code, floor_count, is_active
+                    FROM public.blocks
+                    WHERE id = %s AND organization_id = %s
+                    FOR UPDATE
+                    """,
+                    [block_id, organization_id],
+                )
+                block = cursor.fetchone()
+                if block is None:
+                    raise NotFound("بلوک موردنظر در این مجموعه پیدا نشد.")
+                if not block[4]:
+                    raise ValidationError("بلوک غیرفعال است و امکان ویرایش ندارد.")
+
+                if "name" in updates:
+                    cursor.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM public.blocks
+                            WHERE organization_id = %s
+                              AND id <> %s
+                              AND LOWER(BTRIM(name)) = LOWER(BTRIM(%s))
+                        )
+                        """,
+                        [organization_id, block_id, updates["name"]],
+                    )
+                    if cursor.fetchone()[0]:
+                        raise ValidationError({
+                            "name": "بلوک دیگری با این نام در این مجموعه وجود دارد."
+                        })
+
+                if "code" in updates:
+                    cursor.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM public.blocks
+                            WHERE organization_id = %s
+                              AND id <> %s
+                              AND code IS NOT NULL
+                              AND LOWER(BTRIM(code)) = LOWER(BTRIM(%s))
+                        )
+                        """,
+                        [organization_id, block_id, updates["code"]],
+                    )
+                    if cursor.fetchone()[0]:
+                        raise ValidationError({
+                            "code": "کد دیگری با این مقدار در این مجموعه ثبت شده است."
+                        })
+
+                if "floors" in updates:
+                    cursor.execute(
+                        """
+                        SELECT MAX(floor_number)
+                        FROM public.rooms
+                        WHERE block_id = %s
+                        """,
+                        [block_id],
+                    )
+                    max_room_floor = cursor.fetchone()[0]
+                    if (
+                        max_room_floor is not None
+                        and max_room_floor > updates["floors"]
+                    ):
+                        raise ValidationError({
+                            "floors": (
+                                f"تعداد طبقات نمی‌تواند کمتر از طبقه فعلی اتاق‌ها ({max_room_floor}) باشد."
+                            )
+                        })
+
+                db_updates = {}
+                if "name" in updates:
+                    db_updates["name"] = updates["name"].strip()
+                if "code" in updates:
+                    db_updates["code"] = updates["code"].strip()
+                if "floors" in updates:
+                    db_updates["floor_count"] = updates["floors"]
+                if "description" in updates:
+                    db_updates["description"] = updates["description"]
+
+                if db_updates:
+                    set_clause = ", ".join(
+                        f"{column} = %s" for column in db_updates
+                    )
+                    cursor.execute(
+                        f"""
+                        UPDATE public.blocks
+                        SET {set_clause}, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s AND organization_id = %s
+                        """,
+                        [*db_updates.values(), block_id, organization_id],
+                    )
+
+                return _organization_block_payload(
+                    cursor,
+                    organization_id=organization_id,
+                    block_id=block_id,
+                )
+    except IntegrityError as exc:
+        cause = getattr(exc, "__cause__", None)
+        diagnostic = getattr(cause, "diag", None)
+        constraint_name = getattr(diagnostic, "constraint_name", None)
+        if constraint_name == "uq_blocks_org_name":
+            raise ValidationError({
+                "name": "بلوک دیگری با این نام در این مجموعه وجود دارد."
+            }) from exc
+        if constraint_name == "uq_blocks_org_code_ci":
+            raise ValidationError({
+                "code": "کد دیگری با این مقدار در این مجموعه ثبت شده است."
+            }) from exc
+        raise
+
+
+def delete_organization_block(*, organization_id, block_id, actor_user_id):
+    """Safely deactivate a block; preserve rooms, beds and all history."""
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            _lock_organization_admin(
+                cursor,
+                organization_id=organization_id,
+                actor_user_id=actor_user_id,
+            )
+            cursor.execute(
+                """
+                SELECT id, is_active
+                FROM public.blocks
+                WHERE id = %s AND organization_id = %s
+                FOR UPDATE
+                """,
+                [block_id, organization_id],
+            )
+            block = cursor.fetchone()
+            if block is None:
+                raise NotFound("بلوک موردنظر در این مجموعه پیدا نشد.")
+            if not block[1]:
+                return {
+                    "blockId": str(block_id),
+                    "isActive": False,
+                    "alreadyDeleted": True,
+                }
+
+            # Pending reservations and current/future approved stays block deactivation.
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM public.bed_reservations br
+                    JOIN public.beds bd ON bd.id = br.bed_id
+                    JOIN public.rooms r ON r.id = bd.room_id
+                    WHERE r.block_id = %s
+                      AND (
+                          br.status = 'PENDING'
+                          OR (
+                              br.status = 'APPROVED'
+                              AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+                          )
+                      )
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.relocation_requests lr
+                    WHERE lr.status IN ('PENDING', 'WAITING_STUDENT')
+                      AND (
+                          lr.current_reservation_id IN (
+                              SELECT br.id
+                              FROM public.bed_reservations br
+                              JOIN public.beds bd ON bd.id = br.bed_id
+                              JOIN public.rooms r ON r.id = bd.room_id
+                              WHERE r.block_id = %s
+                          )
+                          OR lr.target_reservation_id IN (
+                              SELECT br.id
+                              FROM public.bed_reservations br
+                              JOIN public.beds bd ON bd.id = br.bed_id
+                              JOIN public.rooms r ON r.id = bd.room_id
+                              WHERE r.block_id = %s
+                          )
+                          OR lr.requested_bed_id IN (
+                              SELECT bd.id
+                              FROM public.beds bd
+                              JOIN public.rooms r ON r.id = bd.room_id
+                              WHERE r.block_id = %s
+                          )
+                      )
+                )
+                """,
+                [block_id, block_id, block_id, block_id],
+            )
+            if cursor.fetchone()[0]:
+                raise ValidationError({
+                    "block": (
+                        "این بلوک رزرو در انتظار، اقامت جاری/آینده یا درخواست جابه‌جایی فعال دارد؛ "
+                        "ابتدا آن‌ها را تعیین تکلیف کنید."
+                    )
+                })
+
+            cursor.execute(
+                """
+                UPDATE public.blocks
+                SET is_active = FALSE,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND organization_id = %s
+                RETURNING id
+                """,
+                [block_id, organization_id],
+            )
+            cursor.fetchone()
+            return {
+                "blockId": str(block_id),
+                "isActive": False,
+                "alreadyDeleted": False,
+            }
+
+def set_existing_block_gender(
+    *, organization_id, block_id, actor_user_id, gender
+):
+    """Set gender once for a legacy block whose gender is still NULL."""
+    gender = str(gender).strip().upper()
+    if gender not in {"MALE", "FEMALE"}:
+        raise ValidationError({"gender": "جنسیت باید MALE یا FEMALE باشد."})
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT o.id
+                FROM public.organizations o
+                JOIN public.organization_memberships om
+                    ON om.organization_id = o.id
+                JOIN public.users u ON u.id = om.user_id
+                WHERE o.id = %s
+                  AND o.is_active = TRUE
+                  AND om.user_id = %s
+                  AND om.is_active = TRUE
+                  AND om.membership_role = 'ADMIN'
+                  AND u.role = 'ORGANIZATION_ADMIN'
+                  AND u.is_active = TRUE
+                FOR UPDATE OF o, om
+            """, [organization_id, actor_user_id])
+            if cursor.fetchone() is None:
+                raise PermissionDenied("شما دسترسی مدیریت فعال این مجموعه را ندارید.")
+
+            cursor.execute("""
+                SELECT id, gender, is_active
+                FROM public.blocks
+                WHERE id = %s AND organization_id = %s
+                FOR UPDATE
+            """, [block_id, organization_id])
+            block = cursor.fetchone()
+            if block is None:
+                raise NotFound("بلوک موردنظر در این مجموعه پیدا نشد.")
+
+            current_gender = block[1]
+            if current_gender is not None:
+                if current_gender == gender:
+                    return {
+                        "id": block[0],
+                        "gender": current_gender.lower(),
+                        "already_assigned": True,
+                    }
+                raise ValidationError({
+                    "gender": "جنسیت بلوک پس از تعیین اولیه قابل تغییر نیست."
+                })
+
+            # Existing active or future reservations must agree with the
+            # one-time gender assignment. Pending requests are included.
+            cursor.execute("""
+                SELECT
+                    EXISTS (
+                        SELECT 1
+                        FROM public.bed_reservations br
+                        JOIN public.student_profiles sp
+                            ON sp.id = br.student_profile_id
+                        JOIN public.beds bd ON bd.id = br.bed_id
+                        JOIN public.rooms r ON r.id = bd.room_id
+                        WHERE r.block_id = %s
+                          AND br.status IN ('PENDING', 'APPROVED')
+                          AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+                          AND (sp.gender IS NULL OR sp.gender <> %s)
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM public.relocation_requests lr
+                        JOIN public.bed_reservations source_reservation
+                            ON source_reservation.id = lr.current_reservation_id
+                        JOIN public.student_profiles requester_profile
+                            ON requester_profile.id = source_reservation.student_profile_id
+                        LEFT JOIN public.bed_reservations target_reservation
+                            ON target_reservation.id = lr.target_reservation_id
+                        LEFT JOIN public.student_profiles target_profile
+                            ON target_profile.id = target_reservation.student_profile_id
+                        JOIN public.beds destination_bed
+                            ON destination_bed.id = lr.requested_bed_id
+                        JOIN public.rooms destination_room
+                            ON destination_room.id = destination_bed.room_id
+                        WHERE destination_room.block_id = %s
+                          AND lr.status IN ('PENDING', 'WAITING_STUDENT')
+                          AND (
+                              requester_profile.gender IS NULL
+                              OR requester_profile.gender <> %s
+                              OR (
+                                  target_profile.id IS NOT NULL
+                                  AND (
+                                      target_profile.gender IS NULL
+                                      OR target_profile.gender <> %s
+                                  )
+                              )
+                          )
+                    )
+            """, [block_id, gender, block_id, gender, gender])
+            if cursor.fetchone()[0]:
+                raise ValidationError({
+                    "gender": (
+                        "با جنسیت انتخاب‌شده، رزرو فعال یا در انتظار ناسازگار وجود دارد. "
+                        "ابتدا وضعیت این رزروها را بررسی کنید."
+                    )
+                })
+
+            cursor.execute("""
+                UPDATE public.blocks
+                SET gender = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND organization_id = %s AND gender IS NULL
+                RETURNING id, gender
+            """, [gender, block_id, organization_id])
+            updated = cursor.fetchone()
+            if updated is None:
+                raise ValidationError("جنسیت بلوک هم‌زمان توسط کاربر دیگری تعیین شده است.")
+
+            return {
+                "id": updated[0],
+                "gender": updated[1].lower(),
+                "already_assigned": False,
+            }
+
+def create_room(*, organization_id, block_id, actor_user_id, data):
+    """Create a room and all of its beds atomically from the requested capacity."""
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
                 cursor.execute(
                     """
                     SELECT o.id
@@ -162,33 +615,38 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     """,
                     [organization_id, actor_user_id],
                 )
-                if not cursor.fetchone():
-                    raise PermissionDenied(
-                        "You do not have permission to manage this organization."
-                    )
-                # بررسی تعلق بلوک به سازمان
+                if cursor.fetchone() is None:
+                    raise PermissionDenied("شما دسترسی مدیریت فعال این مجموعه را ندارید.")
+
                 cursor.execute(
                     """
-                    SELECT id, is_active
+                    SELECT id, is_active, gender
                     FROM public.blocks
-                    WHERE id = %s
-                      AND organization_id = %s
+                    WHERE id = %s AND organization_id = %s
                     FOR UPDATE
                     """,
                     [block_id, organization_id],
                 )
                 block = cursor.fetchone()
-                if not block:
-                    raise NotFound("Block not found.")
+                if block is None:
+                    raise NotFound("بلوک موردنظر در این مجموعه پیدا نشد.")
                 if not block[1]:
-                    raise ValidationError(
-                        {"block_id": "Cannot create a room in an inactive block."}
-                    )
+                    raise ValidationError({"blockId": "امکان ایجاد اتاق در بلوک غیرفعال وجود ندارد."})
+                if block[2] not in {"MALE", "FEMALE"}:
+                    raise ValidationError({"blockId": "ابتدا باید جنسیت بلوک توسط مدیر مجموعه تعیین شود."})
+
                 room_number = data["room_number"].strip()
-                # بررسی تکراری نبودن شماره اتاق در همان بلوک
+                capacity = int(data["capacity"])
+                facilities = data.get("facilities", [])
+                requested_status = data.get("status", "available")
+                is_under_maintenance = requested_status == "maintenance"
+
+                if not 1 <= capacity <= 100:
+                    raise ValidationError({"capacity": "ظرفیت اتاق باید بین ۱ تا ۱۰۰ باشد."})
+
                 cursor.execute(
                     """
-                    SELECT id
+                    SELECT 1
                     FROM public.rooms
                     WHERE block_id = %s
                       AND LOWER(TRIM(room_number)) = LOWER(TRIM(%s))
@@ -197,53 +655,87 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     [block_id, room_number],
                 )
                 if cursor.fetchone():
-                    raise ValidationError(
-                        {"room_number": "A room with this number already exists in this block."}
-                    )
-                # ایجاد اتاق
+                    raise ValidationError({"number": "این شماره اتاق قبلاً در بلوک ثبت شده است."})
+
+                # Room capacity is derived from active bed records; no duplicate capacity column.
                 cursor.execute(
                     """
                     INSERT INTO public.rooms (
-                        block_id,
-                        room_number,
-                        floor_number,
-                        description,
-                        created_by
+                        block_id, room_number, floor_number, description,
+                        facilities, is_under_maintenance, is_active, created_by
                     )
-                    VALUES (%s, %s, %s, %s, %s)
-                    RETURNING
-                        id,
-                        block_id,
-                        room_number,
-                        floor_number,
-                        description,
-                        is_active,
-                        created_by,
-                        created_at,
-                        updated_at
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, TRUE, %s)
+                    RETURNING id, block_id, room_number, floor_number,
+                              description, facilities, is_under_maintenance,
+                              is_active, created_at, updated_at
                     """,
                     [
                         block_id,
                         room_number,
                         data.get("floor_number"),
                         data.get("description"),
+                        json.dumps(facilities, ensure_ascii=False),
+                        is_under_maintenance,
                         actor_user_id,
                     ],
                 )
-                columns = [column[0] for column in cursor.description]
-                room = dict(zip(columns, cursor.fetchone()))
-                return room
+                row = cursor.fetchone()
+                room_id = row[0]
+
+                # Create one independently identified bed per capacity slot.
+                cursor.execute(
+                    """
+                    INSERT INTO public.beds (
+                        room_id, bed_number, description, is_active, created_by
+                    )
+                    SELECT %s, slot.number::text, NULL, TRUE, %s
+                    FROM generate_series(1, %s) AS slot(number)
+                    RETURNING id, room_id, bed_number, description,
+                              is_active, created_by, created_at, updated_at
+                    """,
+                    [room_id, actor_user_id, capacity],
+                )
+                bed_rows = cursor.fetchall()
+                beds = [
+                    {
+                        "id": str(bed[0]),
+                        "roomId": str(bed[1]),
+                        "bedNumber": bed[2],
+                        "description": bed[3],
+                        "isActive": bed[4],
+                        "createdBy": bed[5],
+                        "createdAt": bed[6],
+                        "updatedAt": bed[7],
+                    }
+                    for bed in sorted(bed_rows, key=lambda item: int(item[2]))
+                ]
+
+                stored_facilities = row[5]
+                if isinstance(stored_facilities, str):
+                    stored_facilities = _normalize_amenities(stored_facilities)
+
+                # A new room cannot be full until reservations consume its capacity.
+                room_status = "maintenance" if is_under_maintenance else "available"
+                return {
+                    "id": str(room_id),
+                    "buildingId": str(block_id),
+                    "number": row[2],
+                    "floor": row[3],
+                    "capacity": len(beds),
+                    "occupied": 0,
+                    "facilities": stored_facilities or [],
+                    "status": room_status,
+                    "description": row[4],
+                    "beds": beds,
+                    "createdAt": row[8],
+                }
     except IntegrityError as exc:
         cause = getattr(exc, "__cause__", None)
-        constraint_name = getattr(
-            getattr(cause, "diag", None),
-            "constraint_name",
-            None,
-        )
+        constraint_name = getattr(getattr(cause, "diag", None), "constraint_name", None)
         if constraint_name == "uq_rooms_block_number":
-            raise ValidationError(
-                {"room_number": "A room with this number already exists in this block."}
-            )
+            raise ValidationError({"number": "این شماره اتاق قبلاً در بلوک ثبت شده است."}) from exc
+        if constraint_name == "uq_beds_room_number":
+            raise ValidationError({"capacity": "شماره‌گذاری تخت‌ها با داده‌های موجود تداخل دارد."}) from exc
         raise
 
 def create_bed(
@@ -438,14 +930,19 @@ def get_room_beds(
 
 _STUDENT_ROOM_CTE = """
 WITH student_organization AS (
-    SELECT sr.organization_id
+    SELECT
+        sr.organization_id,
+        sp.gender
     FROM public.student_registry sr
+    JOIN public.student_profiles sp
+        ON sp.user_id = sr.user_id
     JOIN public.organizations o
         ON o.id = sr.organization_id
     WHERE sr.user_id = %s
       AND sr.verification_status = 'VERIFIED'
       AND o.is_active = TRUE
-    ORDER BY sr.claimed_at DESC, sr.id DESC
+      AND sp.gender IN ('MALE', 'FEMALE')
+    ORDER BY sr.claimed_at DESC NULLS LAST, sr.id DESC
     LIMIT 1
 ),
 bed_states AS (
@@ -464,15 +961,8 @@ bed_states AS (
         WHERE br.bed_id = bd.id
           AND br.status IN ('APPROVED', 'PENDING')
           AND br.start_date <= CURRENT_DATE
-          AND (
-              br.end_date IS NULL
-              OR br.end_date > CURRENT_DATE
-          )
-        ORDER BY
-            CASE br.status
-                WHEN 'APPROVED' THEN 1
-                ELSE 2
-            END
+          AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+        ORDER BY CASE br.status WHEN 'APPROVED' THEN 1 ELSE 2 END
         LIMIT 1
     ) active_reservation ON TRUE
     WHERE bd.is_active = TRUE
@@ -494,9 +984,7 @@ amenity_summary AS (
     SELECT
         ra.room_id,
         BOOL_OR(a.code = 'BALCONY') AS has_balcony,
-        BOOL_OR(
-            a.code = 'PRIVATE_BATHROOM'
-        ) AS has_private_bathroom,
+        BOOL_OR(a.code = 'PRIVATE_BATHROOM') AS has_private_bathroom,
         COALESCE(
             JSONB_AGG(
                 JSONB_BUILD_OBJECT(
@@ -504,15 +992,13 @@ amenity_summary AS (
                     'code', a.code,
                     'name', a.name,
                     'description', a.description
-                )
-                ORDER BY a.name
+                ) ORDER BY a.name
             ),
             '[]'::JSONB
         ) AS amenities
     FROM public.room_amenities ra
     JOIN public.amenities a
-        ON a.id = ra.amenity_id
-       AND a.is_active = TRUE
+        ON a.id = ra.amenity_id AND a.is_active = TRUE
     GROUP BY ra.room_id
 ),
 room_base AS (
@@ -521,57 +1007,80 @@ room_base AS (
         r.block_id,
         b.organization_id,
         b.name AS building,
+        b.gender AS block_gender,
         r.room_number,
         r.floor_number,
         r.description,
+        COALESCE(r.facilities, '[]'::jsonb) AS facilities,
+        r.is_under_maintenance,
         COALESCE(bc.capacity, 0)::INTEGER AS capacity,
-        COALESCE(
-            bc.occupied_beds, 0
-        )::INTEGER AS occupied_beds,
-        COALESCE(
-            bc.pending_beds, 0
-        )::INTEGER AS pending_beds,
-        COALESCE(
-            am.has_balcony, FALSE
-        ) AS has_balcony,
-        COALESCE(
-            am.has_private_bathroom, FALSE
-        ) AS has_private_bathroom,
-        COALESCE(
-            am.amenities, '[]'::JSONB
-        ) AS amenities,
+        COALESCE(bc.occupied_beds, 0)::INTEGER AS occupied_beds,
+        COALESCE(bc.pending_beds, 0)::INTEGER AS pending_beds,
+        COALESCE(am.has_balcony, FALSE) AS has_balcony,
+        COALESCE(am.has_private_bathroom, FALSE) AS has_private_bathroom,
+        COALESCE(am.amenities, '[]'::JSONB) AS amenities,
         r.created_at
     FROM public.rooms r
-    JOIN public.blocks b
-        ON b.id = r.block_id
+    JOIN public.blocks b ON b.id = r.block_id
     JOIN student_organization so
         ON so.organization_id = b.organization_id
-    LEFT JOIN bed_counts bc
-        ON bc.room_id = r.id
-    LEFT JOIN amenity_summary am
-        ON am.room_id = r.id
+       AND so.gender = b.gender
+    LEFT JOIN bed_counts bc ON bc.room_id = r.id
+    LEFT JOIN amenity_summary am ON am.room_id = r.id
     WHERE r.is_active = TRUE
       AND b.is_active = TRUE
+      AND r.is_under_maintenance = FALSE
 ),
 room_data AS (
     SELECT
         *,
-        GREATEST(
-            capacity - occupied_beds - pending_beds,
-            0
-        )::INTEGER AS available_beds,
+        GREATEST(capacity - occupied_beds - pending_beds, 0)::INTEGER
+            AS available_beds,
         CASE
             WHEN capacity = 0 THEN 'unavailable'
-            WHEN occupied_beds = 0
-             AND pending_beds = 0
-                THEN 'available'
-            WHEN capacity - occupied_beds - pending_beds <= 0
-                THEN 'full'
+            WHEN occupied_beds = 0 AND pending_beds = 0 THEN 'available'
+            WHEN capacity - occupied_beds - pending_beds <= 0 THEN 'full'
             ELSE 'partial'
         END AS availability_status
     FROM room_base
 )
 """
+
+
+def _require_student_gender(cursor, *, user_id):
+    """Fail closed when the student's manager-assigned gender is missing/invalid."""
+    cursor.execute(
+        """
+        SELECT sp.gender
+        FROM public.student_profiles sp
+        JOIN public.users u ON u.id = sp.user_id
+        JOIN LATERAL (
+            SELECT sr.organization_id
+            FROM public.student_registry sr
+            JOIN public.organizations o
+                ON o.id = sr.organization_id AND o.is_active = TRUE
+            WHERE sr.user_id = u.id
+              AND sr.verification_status = 'VERIFIED'
+            ORDER BY sr.claimed_at DESC NULLS LAST, sr.id DESC
+            LIMIT 1
+        ) verified_registry ON TRUE
+        WHERE sp.user_id = %s
+          AND u.role = 'STUDENT'
+          AND u.is_active = TRUE
+        LIMIT 1
+        """,
+        [user_id],
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise PermissionDenied("حساب دانشجویی تأییدشده‌ای برای شما پیدا نشد.")
+    gender = (row[0] or "").upper()
+    if gender not in {"MALE", "FEMALE"}:
+        raise ValidationError({
+            "gender": "جنسیت حساب شما توسط مدیر مجموعه تعیین نشده است. با مدیر مجموعه تماس بگیرید."
+        })
+    return gender
+
 
 def _student_room_filters_sql():
     return """
@@ -674,6 +1183,7 @@ def get_student_rooms(
     offset = (page - 1) * page_size
     where_sql = _student_room_filters_sql()
     with connection.cursor() as cursor:
+        _require_student_gender(cursor, user_id=user_id)
         # Count matching rooms.
         cursor.execute(
             _STUDENT_ROOM_CTE
@@ -718,6 +1228,9 @@ def get_student_rooms(
             room["amenities"] = _normalize_amenities(
                 room.get("amenities")
             )
+            room["facilities"] = _normalize_amenities(
+                room.get("facilities")
+            )
     total_pages = (
         (total_count + page_size - 1) // page_size
     )
@@ -749,7 +1262,8 @@ def get_student_room_detail(
     within the authenticated student's organization.
     """
     with connection.cursor() as cursor:
-        # 1. Retrieve the room within the student's organization.
+        _require_student_gender(cursor, user_id=user_id)
+        # 1. Retrieve the room within the student's organization and gender.
         cursor.execute(
             _STUDENT_ROOM_CTE
             + """
@@ -771,6 +1285,9 @@ def get_student_room_detail(
         room = dict(zip(columns, row))
         room["amenities"] = _normalize_amenities(
             room.get("amenities")
+        )
+        room["facilities"] = _normalize_amenities(
+            room.get("facilities")
         )
         # 2. Retrieve active beds and their current status.
         cursor.execute(
@@ -840,3 +1357,588 @@ def get_student_room_detail(
         "room": room,
         "beds": beds,
     }
+
+
+# ---------------------------------------------------------------------------
+# Organization administrator room management (edit, list, soft-delete)
+# ---------------------------------------------------------------------------
+
+def _lock_organization_admin(cursor, *, organization_id, actor_user_id):
+    """Verify and lock the active organization and administrator membership."""
+    cursor.execute(
+        """
+        SELECT o.id
+        FROM public.organizations o
+        JOIN public.organization_memberships om
+            ON om.organization_id = o.id
+        JOIN public.users u
+            ON u.id = om.user_id
+        WHERE o.id = %s
+          AND o.is_active = TRUE
+          AND om.user_id = %s
+          AND om.is_active = TRUE
+          AND om.membership_role = 'ADMIN'
+          AND u.role = 'ORGANIZATION_ADMIN'
+          AND u.is_active = TRUE
+        FOR UPDATE OF o, om
+        """,
+        [organization_id, actor_user_id],
+    )
+    if cursor.fetchone() is None:
+        raise PermissionDenied("شما دسترسی مدیریت فعال این مجموعه را ندارید.")
+
+
+def _organization_room_payload(cursor, *, organization_id, block_id, room_id):
+    """Build the same camelCase room representation used by room creation."""
+    cursor.execute(
+        """
+        SELECT
+            r.id,
+            r.block_id,
+            r.room_number,
+            r.floor_number,
+            r.description,
+            COALESCE(r.facilities, '[]'::jsonb) AS facilities,
+            r.is_under_maintenance,
+            r.is_active,
+            r.created_at,
+            (
+                SELECT COUNT(*)
+                FROM public.beds bd
+                WHERE bd.room_id = r.id AND bd.is_active = TRUE
+            )::INTEGER AS capacity,
+            (
+                SELECT COUNT(*)
+                FROM public.beds bd
+                WHERE bd.room_id = r.id
+                  AND bd.is_active = TRUE
+                  AND EXISTS (
+                      SELECT 1
+                      FROM public.bed_reservations br
+                      WHERE br.bed_id = bd.id
+                        AND br.status = 'APPROVED'
+                        AND br.start_date <= CURRENT_DATE
+                        AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+                  )
+            )::INTEGER AS occupied,
+            (
+                SELECT COUNT(*)
+                FROM public.beds bd
+                WHERE bd.room_id = r.id
+                  AND bd.is_active = TRUE
+                  AND EXISTS (
+                      SELECT 1
+                      FROM public.bed_reservations br
+                      WHERE br.bed_id = bd.id
+                        AND br.status = 'PENDING'
+                        AND br.start_date <= CURRENT_DATE
+                        AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+                  )
+            )::INTEGER AS pending
+        FROM public.rooms r
+        JOIN public.blocks b ON b.id = r.block_id
+        WHERE r.id = %s
+          AND r.block_id = %s
+          AND b.organization_id = %s
+        """,
+        [room_id, block_id, organization_id],
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise NotFound("اتاق موردنظر در این مجموعه پیدا نشد.")
+
+    columns = [column[0] for column in cursor.description]
+    room = dict(zip(columns, row))
+    facilities = _normalize_amenities(room.get("facilities"))
+
+    cursor.execute(
+        """
+        SELECT
+            bd.id,
+            bd.room_id,
+            bd.bed_number,
+            bd.description,
+            bd.is_active,
+            bd.created_by,
+            bd.created_at,
+            bd.updated_at
+        FROM public.beds bd
+        WHERE bd.room_id = %s
+          AND bd.is_active = TRUE
+        ORDER BY
+            CASE WHEN bd.bed_number ~ '^[0-9]+$' THEN 0 ELSE 1 END,
+            CASE WHEN bd.bed_number ~ '^[0-9]+$' THEN bd.bed_number::BIGINT END,
+            bd.bed_number,
+            bd.id
+        """,
+        [room_id],
+    )
+    beds = []
+    for bed in cursor.fetchall():
+        beds.append({
+            "id": str(bed[0]),
+            "roomId": str(bed[1]),
+            "bedNumber": bed[2],
+            "description": bed[3],
+            "isActive": bed[4],
+            "createdBy": bed[5],
+            "createdAt": bed[6],
+            "updatedAt": bed[7],
+        })
+
+    # cursor rows are converted to a dictionary above, so access every
+    # selected field by its SQL alias rather than positional indexes.
+    capacity = int(room["capacity"] or 0)
+    occupied = int(room["occupied"] or 0)
+    pending = int(room["pending"] or 0)
+
+    if not room["is_active"]:
+        status = "inactive"
+    elif room["is_under_maintenance"]:
+        status = "maintenance"
+    elif capacity > 0 and occupied + pending >= capacity:
+        status = "full"
+    elif capacity > 0:
+        status = "available"
+    else:
+        status = "unavailable"
+
+    return {
+        "id": str(room["id"]),
+        "buildingId": str(room["block_id"]),
+        "number": room["room_number"],
+        "floor": room["floor_number"],
+        "capacity": capacity,
+        "occupied": occupied,
+        "pending": pending,
+        "facilities": facilities,
+        "status": status,
+        "description": room["description"],
+        "beds": beds,
+        "createdAt": room["created_at"],
+        "isActive": room["is_active"],
+    }
+
+
+def get_organization_block_rooms(*, organization_id, block_id, actor_user_id):
+    """List active rooms in one block for its organization administrator."""
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            _lock_organization_admin(
+                cursor,
+                organization_id=organization_id,
+                actor_user_id=actor_user_id,
+            )
+            cursor.execute(
+                """
+                SELECT id
+                FROM public.blocks
+                WHERE id = %s
+                  AND organization_id = %s
+                  AND is_active = TRUE
+                FOR UPDATE
+                """,
+                [block_id, organization_id],
+            )
+            if cursor.fetchone() is None:
+                raise NotFound("بلوک موردنظر در این مجموعه پیدا نشد.")
+
+            cursor.execute(
+                """
+                SELECT id
+                FROM public.rooms
+                WHERE block_id = %s AND is_active = TRUE
+                ORDER BY floor_number NULLS LAST, room_number, id
+                """,
+                [block_id],
+            )
+            room_ids = [row[0] for row in cursor.fetchall()]
+            rooms = [
+                _organization_room_payload(
+                    cursor,
+                    organization_id=organization_id,
+                    block_id=block_id,
+                    room_id=room_id,
+                )
+                for room_id in room_ids
+            ]
+            return {"count": len(rooms), "rooms": rooms}
+
+
+def get_organization_room_detail(
+    *, organization_id, block_id, room_id, actor_user_id
+):
+    """Retrieve a room and its active beds for its organization administrator."""
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            _lock_organization_admin(
+                cursor,
+                organization_id=organization_id,
+                actor_user_id=actor_user_id,
+            )
+            cursor.execute(
+                """
+                SELECT r.id
+                FROM public.rooms r
+                JOIN public.blocks b ON b.id = r.block_id
+                WHERE r.id = %s
+                  AND r.block_id = %s
+                  AND b.organization_id = %s
+                  AND r.is_active = TRUE
+                """,
+                [room_id, block_id, organization_id],
+            )
+            if cursor.fetchone() is None:
+                raise NotFound("اتاق موردنظر پیدا نشد یا غیرفعال است.")
+            return _organization_room_payload(
+                cursor,
+                organization_id=organization_id,
+                block_id=block_id,
+                room_id=room_id,
+            )
+
+
+def update_organization_room(
+    *, organization_id, block_id, room_id, actor_user_id, data
+):
+    """Update room fields and safely reconcile active bed capacity."""
+    if not data:
+        raise ValidationError("حداقل یک فیلد برای ویرایش ارسال کنید.")
+
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                _lock_organization_admin(
+                    cursor,
+                    organization_id=organization_id,
+                    actor_user_id=actor_user_id,
+                )
+
+                cursor.execute(
+                    """
+                    SELECT r.id, r.block_id, r.room_number, r.is_active,
+                           b.is_active
+                    FROM public.rooms r
+                    JOIN public.blocks b ON b.id = r.block_id
+                    WHERE r.id = %s
+                      AND r.block_id = %s
+                      AND b.organization_id = %s
+                    FOR UPDATE OF r, b
+                    """,
+                    [room_id, block_id, organization_id],
+                )
+                room_row = cursor.fetchone()
+                if room_row is None:
+                    raise NotFound("اتاق موردنظر در این مجموعه پیدا نشد.")
+                if not room_row[3] or not room_row[4]:
+                    raise ValidationError("اتاق یا بلوک غیرفعال است و امکان ویرایش وجود ندارد.")
+
+                # Lock every bed row before changing the room's capacity.
+                cursor.execute(
+                    """
+                    SELECT id, bed_number, is_active
+                    FROM public.beds
+                    WHERE room_id = %s
+                    ORDER BY id
+                    FOR UPDATE
+                    """,
+                    [room_id],
+                )
+                all_beds = cursor.fetchall()
+                active_beds = [row for row in all_beds if row[2]]
+                current_capacity = len(active_beds)
+                requested_capacity = data.get("capacity", current_capacity)
+
+                if requested_capacity < current_capacity:
+                    reduce_by = current_capacity - requested_capacity
+                    cursor.execute(
+                        """
+                        SELECT bd.id
+                        FROM public.beds bd
+                        WHERE bd.room_id = %s
+                          AND bd.is_active = TRUE
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.bed_reservations br
+                              WHERE br.bed_id = bd.id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.relocation_requests lr
+                              WHERE lr.requested_bed_id = bd.id
+                                AND lr.status IN ('PENDING', 'WAITING_STUDENT')
+                          )
+                        ORDER BY
+                            CASE WHEN bd.bed_number ~ '^[0-9]+$' THEN 0 ELSE 1 END DESC,
+                            CASE WHEN bd.bed_number ~ '^[0-9]+$' THEN bd.bed_number::BIGINT END DESC NULLS LAST,
+                            bd.bed_number DESC,
+                            bd.id DESC
+                        LIMIT %s
+                        FOR UPDATE OF bd
+                        """,
+                        [room_id, reduce_by],
+                    )
+                    removable_ids = [row[0] for row in cursor.fetchall()]
+                    if len(removable_ids) < reduce_by:
+                        raise ValidationError({
+                            "capacity": (
+                                "کاهش ظرفیت ممکن نیست؛ به تعداد لازم تختِ فعال و بدون سابقه رزرو وجود ندارد. "
+                                "برای حفظ تاریخچه، تخت‌های دارای هرگونه سابقه رزرو غیرفعال نمی‌شوند."
+                            ),
+                            "currentCapacity": current_capacity,
+                            "requestedCapacity": requested_capacity,
+                            "reducibleBeds": len(removable_ids),
+                        })
+
+                    cursor.execute(
+                        """
+                        UPDATE public.beds
+                        SET is_active = FALSE,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE room_id = %s
+                          AND id = ANY(%s::BIGINT[])
+                        """,
+                        [room_id, removable_ids],
+                    )
+
+                elif requested_capacity > current_capacity:
+                    increase_by = requested_capacity - current_capacity
+                    cursor.execute(
+                        """
+                        SELECT id, bed_number
+                        FROM public.beds bd
+                        WHERE bd.room_id = %s
+                          AND bd.is_active = FALSE
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.bed_reservations br
+                              WHERE br.bed_id = bd.id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.relocation_requests lr
+                              WHERE lr.requested_bed_id = bd.id
+                                AND lr.status IN ('PENDING', 'WAITING_STUDENT')
+                          )
+                        ORDER BY
+                            CASE WHEN bd.bed_number ~ '^[0-9]+$' THEN 0 ELSE 1 END,
+                            CASE WHEN bd.bed_number ~ '^[0-9]+$' THEN bd.bed_number::BIGINT END,
+                            bd.bed_number,
+                            bd.id
+                        LIMIT %s
+                        FOR UPDATE OF bd
+                        """,
+                        [room_id, increase_by],
+                    )
+                    reusable_beds = cursor.fetchall()
+                    reactivated_ids = [row[0] for row in reusable_beds]
+                    if reactivated_ids:
+                        cursor.execute(
+                            """
+                            UPDATE public.beds
+                            SET is_active = TRUE,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE room_id = %s
+                              AND id = ANY(%s::BIGINT[])
+                            """,
+                            [room_id, reactivated_ids],
+                        )
+                    remaining = increase_by - len(reactivated_ids)
+
+                    if remaining > 0:
+                        existing_numbers = {
+                            str(row[1]).strip().casefold()
+                            for row in all_beds
+                        }
+                        next_number = 1
+                        while remaining > 0:
+                            candidate = str(next_number)
+                            if candidate.casefold() not in existing_numbers:
+                                cursor.execute(
+                                    """
+                                    INSERT INTO public.beds (
+                                        room_id, bed_number, description,
+                                        is_active, created_by
+                                    )
+                                    VALUES (%s, %s, NULL, TRUE, %s)
+                                    """,
+                                    [room_id, candidate, actor_user_id],
+                                )
+                                existing_numbers.add(candidate.casefold())
+                                remaining -= 1
+                            next_number += 1
+                            if next_number > 10000:
+                                raise ValidationError({
+                                    "capacity": "برای ایجاد شماره جدید تخت فضای شماره‌گذاری کافی پیدا نشد."
+                                })
+
+                update_fields = []
+                update_values = []
+                if "room_number" in data:
+                    update_fields.append("room_number = %s")
+                    update_values.append(data["room_number"])
+                if "floor_number" in data:
+                    update_fields.append("floor_number = %s")
+                    update_values.append(data["floor_number"])
+                if "description" in data:
+                    update_fields.append("description = %s")
+                    update_values.append(data["description"])
+                if "facilities" in data:
+                    update_fields.append("facilities = %s::jsonb")
+                    update_values.append(json.dumps(data["facilities"], ensure_ascii=False))
+                if "status" in data:
+                    update_fields.append("is_under_maintenance = %s")
+                    update_values.append(data["status"] == "maintenance")
+
+                if update_fields:
+                    update_values.extend([room_id, block_id, organization_id])
+                    cursor.execute(
+                        f"""
+                        UPDATE public.rooms r
+                        SET {', '.join(update_fields)},
+                            updated_at = CURRENT_TIMESTAMP
+                        FROM public.blocks b
+                        WHERE r.id = %s
+                          AND r.block_id = %s
+                          AND b.id = r.block_id
+                          AND b.organization_id = %s
+                        """,
+                        update_values,
+                    )
+
+                return _organization_room_payload(
+                    cursor,
+                    organization_id=organization_id,
+                    block_id=block_id,
+                    room_id=room_id,
+                )
+
+    except IntegrityError as exc:
+        cause = getattr(exc, "__cause__", None)
+        diagnostic = getattr(cause, "diag", None)
+        constraint_name = getattr(diagnostic, "constraint_name", None)
+        if constraint_name == "uq_rooms_block_number":
+            raise ValidationError({
+                "number": "این شماره اتاق قبلاً در این بلوک ثبت شده است."
+            }) from exc
+        if constraint_name == "uq_beds_room_number":
+            raise ValidationError({
+                "capacity": "شماره‌گذاری تخت‌ها با داده‌های موجود تداخل دارد."
+            }) from exc
+        raise
+
+
+def delete_organization_room(
+    *, organization_id, block_id, room_id, actor_user_id
+):
+    """Soft-delete a room and its beds after checking active reservations."""
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            _lock_organization_admin(
+                cursor,
+                organization_id=organization_id,
+                actor_user_id=actor_user_id,
+            )
+
+            cursor.execute(
+                """
+                SELECT r.id, r.is_active
+                FROM public.rooms r
+                JOIN public.blocks b ON b.id = r.block_id
+                WHERE r.id = %s
+                  AND r.block_id = %s
+                  AND b.organization_id = %s
+                FOR UPDATE OF r
+                """,
+                [room_id, block_id, organization_id],
+            )
+            room_row = cursor.fetchone()
+            if room_row is None:
+                raise NotFound("اتاق موردنظر در این مجموعه پیدا نشد.")
+            if not room_row[1]:
+                return {
+                    "roomId": str(room_id),
+                    "deleted": True,
+                    "alreadyDeleted": True,
+                }
+
+            # Lock the beds so a concurrent reservation cannot target them
+            # while the room is being deactivated.
+            cursor.execute(
+                """
+                SELECT id
+                FROM public.beds
+                WHERE room_id = %s
+                ORDER BY id
+                FOR UPDATE
+                """,
+                [room_id],
+            )
+            bed_ids = [row[0] for row in cursor.fetchall()]
+
+            # Pending requests always block deletion. Approved reservations
+            # block deletion while their stay is current or in the future.
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM public.bed_reservations br
+                    WHERE br.bed_id = ANY(%s::BIGINT[])
+                      AND (
+                          br.status = 'PENDING'
+                          OR (
+                              br.status = 'APPROVED'
+                              AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+                          )
+                      )
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.relocation_requests lr
+                    WHERE lr.status IN ('PENDING', 'WAITING_STUDENT')
+                      AND (
+                          lr.requested_bed_id = ANY(%s::BIGINT[])
+                          OR lr.current_reservation_id IN (
+                              SELECT br.id
+                              FROM public.bed_reservations br
+                              WHERE br.bed_id = ANY(%s::BIGINT[])
+                          )
+                      )
+                )
+                """,
+                [bed_ids, bed_ids, bed_ids],
+            )
+            if cursor.fetchone()[0]:
+                raise ValidationError({
+                    "room": (
+                        "این اتاق رزرو جاری، رزرو در انتظار یا درخواست جابه‌جایی فعال دارد؛ "
+                        "ابتدا درخواست‌ها را تعیین تکلیف کنید."
+                    )
+                })
+
+            if bed_ids:
+                cursor.execute(
+                    """
+                    UPDATE public.beds
+                    SET is_active = FALSE,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE room_id = %s AND is_active = TRUE
+                    """,
+                    [room_id],
+                )
+
+            cursor.execute(
+                """
+                UPDATE public.rooms
+                SET is_active = FALSE,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND block_id = %s
+                """,
+                [room_id, block_id],
+            )
+
+            return {
+                "roomId": str(room_id),
+                "deleted": True,
+                "alreadyDeleted": False,
+            }

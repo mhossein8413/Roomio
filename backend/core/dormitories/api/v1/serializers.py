@@ -3,68 +3,153 @@ from rest_framework import serializers
 
 
 class BlockCreateSerializer(serializers.Serializer):
-    """
-    Validate data for creating a dormitory block.
-    """
+    """Validate frontend block creation fields."""
 
-    name = serializers.CharField(
-        max_length=100,
-        required=True,
-        allow_blank=False,
-        trim_whitespace=True,
-    )
+    name = serializers.CharField(max_length=100, required=True, allow_blank=False, trim_whitespace=True)
+    code = serializers.CharField(max_length=30, required=True, allow_blank=False, trim_whitespace=True)
+    floors = serializers.IntegerField(required=True, min_value=1, max_value=30)
+    description = serializers.CharField(required=False, allow_null=True, allow_blank=True, trim_whitespace=True)
+    gender = serializers.CharField(required=True, allow_blank=False, max_length=10, trim_whitespace=True)
 
-    description = serializers.CharField(
-        required=False,
-        allow_null=True,
-        allow_blank=True,
-        trim_whitespace=True,
-    )
+    def validate_gender(self, value):
+        value = value.strip().upper()
+        if value not in {"MALE", "FEMALE"}:
+            raise serializers.ValidationError("جنسیت بلوک باید male یا female باشد.")
+        return value
+
+    def validate_code(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("کد بلوک الزامی است.")
+        return value
 
     def validate_name(self, value):
-        return value.strip()
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("نام بلوک الزامی است.")
+        return value
 
     def validate_description(self, value):
-        if value is not None:
-            value = value.strip()
+        return value.strip() or None if value is not None else None
 
-        return value or None
+    def validate(self, attrs):
+        unknown = set(self.initial_data.keys()) - set(self.fields.keys())
+        if unknown:
+            raise serializers.ValidationError({
+                key: "این فیلد برای بلوک پشتیبانی نمی‌شود."
+                for key in sorted(unknown)
+            })
+        return attrs
+
+
+class BlockUpdateSerializer(serializers.Serializer):
+    """Validate block edits; gender and active state are immutable here."""
+
+    name = serializers.CharField(required=False, max_length=100, allow_blank=False, trim_whitespace=True)
+    code = serializers.CharField(required=False, max_length=30, allow_blank=False, trim_whitespace=True)
+    floors = serializers.IntegerField(required=False, min_value=1, max_value=30)
+    description = serializers.CharField(required=False, allow_null=True, allow_blank=True, trim_whitespace=True)
+
+    def validate_name(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("نام بلوک الزامی است.")
+        return value
+
+    def validate_code(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("کد بلوک الزامی است.")
+        return value
+
+    def validate_description(self, value):
+        return value.strip() or None if value is not None else None
+
+    def validate(self, attrs):
+        incoming = set(self.initial_data.keys())
+        if "gender" in incoming:
+            raise serializers.ValidationError({
+                "gender": "جنسیت بلوک پس از ایجاد قابل تغییر نیست."
+            })
+        forbidden = incoming & {"status", "isActive", "is_active", "organizationId", "organization_id"}
+        if forbidden:
+            raise serializers.ValidationError({
+                field: "این فیلد مستقیماً قابل ویرایش نیست."
+                for field in sorted(forbidden)
+            })
+        unknown = incoming - set(self.fields.keys())
+        if unknown:
+            raise serializers.ValidationError({
+                key: "این فیلد برای ویرایش بلوک پشتیبانی نمی‌شود."
+                for key in sorted(unknown)
+            })
+        if not attrs:
+            raise serializers.ValidationError("حداقل یک فیلد برای ویرایش بلوک ارسال کنید.")
+        return attrs
 
 
 class RoomCreateSerializer(serializers.Serializer):
-    """
-    Validate data for creating a room.
-    """
+    """Validate frontend room data and legacy snake_case aliases."""
 
-    room_number = serializers.CharField(
-        max_length=20,
-        required=True,
-        allow_blank=False,
-        trim_whitespace=True,
-    )
+    number = serializers.CharField(required=False, max_length=20, allow_blank=False, trim_whitespace=True)
+    floor = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=32767)
 
-    floor_number = serializers.IntegerField(
+    # Backward-compatible aliases for the old API contract.
+    room_number = serializers.CharField(required=False, max_length=20, allow_blank=False, trim_whitespace=True)
+    floor_number = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=32767)
+
+    capacity = serializers.IntegerField(required=True, min_value=1, max_value=100)
+    facilities = serializers.ListField(
+        child=serializers.CharField(max_length=100, allow_blank=False),
         required=False,
-        allow_null=True,
-        min_value=-32768,
-        max_value=32767,
+        default=list,
+        max_length=30,
     )
-
-    description = serializers.CharField(
+    status = serializers.ChoiceField(
+        choices=("available", "full", "maintenance"),
         required=False,
-        allow_null=True,
-        allow_blank=True,
-        trim_whitespace=True,
+        default="available",
     )
+    description = serializers.CharField(required=False, allow_null=True, allow_blank=True, trim_whitespace=True)
 
-    def validate_room_number(self, value):
-        return value.strip()
+    def validate(self, attrs):
+        number = attrs.pop("number", None)
+        legacy_number = attrs.pop("room_number", None)
+        if number and legacy_number and number.strip() != legacy_number.strip():
+            raise serializers.ValidationError({
+                "number": "فیلدهای number و room_number نباید مقادیر متفاوت داشته باشند."
+            })
+        room_number = number or legacy_number
+        if not room_number:
+            raise serializers.ValidationError({"number": "شماره اتاق الزامی است."})
 
-    def validate_description(self, value):
-        if value is not None:
-            value = value.strip()
+        floor = attrs.pop("floor", None)
+        legacy_floor = attrs.pop("floor_number", None)
+        if floor is not None and legacy_floor is not None and floor != legacy_floor:
+            raise serializers.ValidationError({
+                "floor": "فیلدهای floor و floor_number نباید مقادیر متفاوت داشته باشند."
+            })
+        floor_number = floor if floor is not None else legacy_floor
+        if floor_number is None:
+            raise serializers.ValidationError({"floor": "طبقه اتاق الزامی است."})
 
-        return value or None
+        cleaned_facilities = []
+        seen = set()
+        for item in attrs.get("facilities", []):
+            label = item.strip()
+            normalized = label.casefold()
+            if normalized not in seen:
+                cleaned_facilities.append(label)
+                seen.add(normalized)
+
+        description = attrs.get("description")
+        attrs["room_number"] = room_number.strip()
+        attrs["floor_number"] = floor_number
+        attrs["facilities"] = cleaned_facilities
+        attrs["status"] = attrs.get("status", "available")
+        attrs["description"] = description.strip() if description else None
+        return attrs
+
 class BedCreateSerializer(serializers.Serializer):
     """
     Validate data for creating a bed.
@@ -198,3 +283,112 @@ class StudentRoomListQuerySerializer(serializers.Serializer):
 
     def validate_search(self, value):
         return value.strip() or None
+
+
+class BlockGenderSetSerializer(serializers.Serializer):
+    """Validate the one-time gender assignment of an existing legacy block."""
+
+    gender = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        max_length=10,
+        trim_whitespace=True,
+    )
+
+    def validate_gender(self, value):
+        value = value.strip().upper()
+        if value not in {"MALE", "FEMALE"}:
+            raise serializers.ValidationError(
+                "جنسیت بلوک باید male یا female باشد."
+            )
+        return value
+
+
+class RoomUpdateSerializer(serializers.Serializer):
+    """Validate partial room updates using the frontend's camelCase contract."""
+
+    number = serializers.CharField(
+        required=False, max_length=20, allow_blank=False, trim_whitespace=True
+    )
+    room_number = serializers.CharField(
+        required=False, max_length=20, allow_blank=False, trim_whitespace=True
+    )
+    floor = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1, max_value=32767
+    )
+    floor_number = serializers.IntegerField(
+        required=False, allow_null=True, min_value=1, max_value=32767
+    )
+    capacity = serializers.IntegerField(
+        required=False, min_value=1, max_value=100
+    )
+    facilities = serializers.ListField(
+        child=serializers.CharField(max_length=100, allow_blank=False),
+        required=False,
+        max_length=30,
+    )
+    status = serializers.ChoiceField(
+        choices=("available", "full", "maintenance"), required=False
+    )
+    roomStatus = serializers.ChoiceField(
+        choices=("available", "full", "maintenance"), required=False, write_only=True
+    )
+    description = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True, trim_whitespace=True
+    )
+
+    def validate(self, attrs):
+        forbidden_fields = {"occupied", "buildingId", "beds"} & set(self.initial_data.keys())
+        if forbidden_fields:
+            raise serializers.ValidationError({
+                field: "این فیلد توسط سرور محاسبه می‌شود و قابل ارسال نیست."
+                for field in sorted(forbidden_fields)
+            })
+
+        number = attrs.pop("number", None)
+        legacy_number = attrs.pop("room_number", None)
+        if number is not None and legacy_number is not None and number != legacy_number:
+            raise serializers.ValidationError({
+                "number": "فیلدهای number و room_number نباید متفاوت باشند."
+            })
+        selected_number = number if number is not None else legacy_number
+        if selected_number is not None:
+            attrs["room_number"] = selected_number.strip()
+
+        floor = attrs.pop("floor", None)
+        legacy_floor = attrs.pop("floor_number", None)
+        if floor is not None and legacy_floor is not None and floor != legacy_floor:
+            raise serializers.ValidationError({
+                "floor": "فیلدهای floor و floor_number نباید متفاوت باشند."
+            })
+        selected_floor = floor if floor is not None else legacy_floor
+        if selected_floor is not None or "floor" in self.initial_data or "floor_number" in self.initial_data:
+            attrs["floor_number"] = selected_floor
+
+        room_status = attrs.pop("roomStatus", None)
+        if room_status is not None:
+            if "status" in attrs and attrs["status"] != room_status:
+                raise serializers.ValidationError({
+                    "status": "فیلدهای status و roomStatus نباید متفاوت باشند."
+                })
+            attrs["status"] = room_status
+
+        if "facilities" in attrs:
+            cleaned = []
+            seen = set()
+            for item in attrs["facilities"]:
+                item = item.strip()
+                key = item.casefold()
+                if key not in seen:
+                    cleaned.append(item)
+                    seen.add(key)
+            attrs["facilities"] = cleaned
+
+        if "description" in attrs and attrs["description"] is not None:
+            attrs["description"] = attrs["description"].strip() or None
+
+        if not attrs:
+            raise serializers.ValidationError(
+                "حداقل یک فیلد برای ویرایش اتاق ارسال کنید."
+            )
+        return attrs

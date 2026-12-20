@@ -26,6 +26,7 @@ from .serializers import (
     StudentCreateSerializer,
     StudentListQuerySerializer,
     StudentProfileUpdateSerializer,
+    StudentUpdateSerializer,
 )
 
 from students.services import (
@@ -33,38 +34,32 @@ from students.services import (
     save_student_profile,
     create_student,
     get_organization_students,
+    get_organization_student,
+    update_organization_student,
+    delete_organization_student,
+    unblock_organization_student,
 )
 
 logger = logging.getLogger(__name__)
 
 
 class StudentCreateView(APIView):
-    """
-    Create a student inside an organization.
-    Only active organization administrators can access this endpoint.
-    """
+    """Create and list students belonging to one organization."""
 
     permission_classes = [IsOrganizationAdmin]
 
     def post(self, request, organization_id):
-
-        # 1. Validate input data.
         serializer = StudentCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        # 2. Create student account and registry record.
         try:
             student = create_student(
                 organization_id=organization_id,
                 created_by=request.user.id,
                 data=serializer.validated_data,
             )
-
         except DatabaseError:
-            logger.exception(
-                "Database error while creating student."
-            )
-
+            logger.exception("Database error while creating student.")
             return Response(
                 {
                     "success": False,
@@ -74,49 +69,153 @@ class StudentCreateView(APIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        # 3. Return safe student information.
-        student_response = {
-            key: value
-            for key, value in student.items()
-            if key != "username"
-        }
-
         return Response(
             {
                 "success": True,
                 "message": "دانشجو با موفقیت ثبت شد.",
                 "code": "student_created",
-                "student": student_response,
+                "student": student,
             },
             status=status.HTTP_201_CREATED,
         )
 
     def get(self, request, organization_id):
-        query_serializer = StudentListQuerySerializer(
-            data=request.query_params
-        )
-
-        if not query_serializer.is_valid():
-            return Response(
-                query_serializer.errors,
-                status=status.HTTP_400_BAD_REQUEST
-            )
+        query_serializer = StudentListQuerySerializer(data=request.query_params)
+        query_serializer.is_valid(raise_exception=True)
+        query = query_serializer.validated_data
 
         try:
             result = get_organization_students(
                 organization_id=organization_id,
-                page=query_serializer.validated_data["page"],
-                page_size=query_serializer.validated_data["page_size"]
+                page=query["page"],
+                page_size=query["page_size"],
+                search=query.get("search") or None,
+                status=None if query.get("status") == "all" else query.get("status"),
+                accommodation=(
+                    None if query.get("accommodation") == "all"
+                    else query.get("accommodation")
+                ),
+                gender=None if query.get("gender") == "all" else query.get("gender"),
             )
-
-            return Response(result, status=status.HTTP_200_OK)
-
         except DatabaseError:
-            logger.exception("Database error while retrieving organization students")
+            logger.exception("Database error while retrieving organization students.")
             return Response(
-                {"detail": "خطا در دریافت فهرست دانشجویان."},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                {
+                    "success": False,
+                    "message": "خطا در دریافت فهرست دانشجویان.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+        return Response(
+            {
+                "success": True,
+                "message": "فهرست دانشجویان با موفقیت دریافت شد.",
+                "code": "organization_students_retrieved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationStudentDetailView(APIView):
+    """Retrieve, update or soft-delete a student registry record."""
+
+    permission_classes = [IsOrganizationAdmin]
+
+    def get(self, request, organization_id, student_id):
+        try:
+            student = get_organization_student(
+                organization_id=organization_id,
+                student_id=student_id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while retrieving organization student.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت جزئیات دانشجو.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "جزئیات دانشجو با موفقیت دریافت شد.",
+                "code": "organization_student_retrieved",
+                "student": student,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def patch(self, request, organization_id, student_id):
+        serializer = StudentUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            student = update_organization_student(
+                organization_id=organization_id,
+                student_id=student_id,
+                data=serializer.validated_data,
+                actor_user_id=request.user.id,
+                actor_role=request.user.role,
+            )
+        except DatabaseError:
+            logger.exception("Database error while updating organization student.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در ویرایش اطلاعات دانشجو.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "اطلاعات دانشجو با موفقیت ویرایش شد.",
+                "code": "organization_student_updated",
+                "student": student,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def delete(self, request, organization_id, student_id):
+        try:
+            result = delete_organization_student(
+                organization_id=organization_id,
+                student_id=student_id,
+                actor_user_id=request.user.id,
+                actor_role=request.user.role,
+            )
+        except DatabaseError:
+            logger.exception("Database error while deleting organization student.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در حذف دانشجو.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": (
+                    "دانشجو قبلاً حذف شده است."
+                    if result["alreadyDeleted"]
+                    else "دانشجو با موفقیت از مجموعه حذف شد."
+                ),
+                "code": (
+                    "organization_student_already_deleted"
+                    if result["alreadyDeleted"]
+                    else "organization_student_deleted"
+                ),
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class StudentProfileView(APIView):
@@ -437,29 +536,26 @@ class StudentProfileView(APIView):
         )
     
 class OrganizationStudentBlockView(APIView):
-    """
-    Block a student account.
-    Only the active administrator of the same organization
-    can perform this action.
-    """
+    """Block a verified student account."""
 
     permission_classes = [IsOrganizationAdmin]
 
     def post(self, request, organization_id, student_id):
+        from students.services import block_organization_student
 
         try:
-            student = block_organization_student(
+            result = block_organization_student(
                 organization_id=organization_id,
                 student_id=student_id,
                 actor_user_id=request.user.id,
                 actor_role=request.user.role,
             )
-
-        except DatabaseError:
-            logger.exception(
-                "Database error while blocking organization student."
+            student = get_organization_student(
+                organization_id=organization_id,
+                student_id=student_id,
             )
-
+        except DatabaseError:
+            logger.exception("Database error while blocking organization student.")
             return Response(
                 {
                     "success": False,
@@ -474,15 +570,63 @@ class OrganizationStudentBlockView(APIView):
                 "success": True,
                 "message": (
                     "حساب دانشجو قبلاً مسدود شده است."
-                    if student["already_blocked"]
+                    if result["already_blocked"]
                     else "حساب دانشجو با موفقیت مسدود شد."
                 ),
                 "code": (
                     "student_already_blocked"
-                    if student["already_blocked"]
+                    if result["already_blocked"]
                     else "student_blocked"
                 ),
                 "student": student,
             },
             status=status.HTTP_200_OK,
         )
+
+
+class OrganizationStudentUnblockView(APIView):
+    """Unblock a previously verified student account."""
+
+    permission_classes = [IsOrganizationAdmin]
+
+    def post(self, request, organization_id, student_id):
+        try:
+            result = unblock_organization_student(
+                organization_id=organization_id,
+                student_id=student_id,
+                actor_user_id=request.user.id,
+                actor_role=request.user.role,
+            )
+            student = get_organization_student(
+                organization_id=organization_id,
+                student_id=student_id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while unblocking organization student.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در رفع مسدودی حساب دانشجو.",
+                    "code": "database_error",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": (
+                    "حساب دانشجو از قبل فعال بوده است."
+                    if result["alreadyActive"]
+                    else "مسدودی حساب دانشجو با موفقیت رفع شد."
+                ),
+                "code": (
+                    "student_already_active"
+                    if result["alreadyActive"]
+                    else "student_unblocked"
+                ),
+                "student": student,
+            },
+            status=status.HTTP_200_OK,
+        )
+

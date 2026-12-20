@@ -15,7 +15,6 @@ PROFILE_FIELDS = (
     "major",
     "degree",
     "entry_year",
-    "gender",
     "description",
     "father_name",
     "birth_date",
@@ -74,24 +73,38 @@ def create_student(
     data,
 ):
     """
-    Create a student account and student registry record
-    using raw SQL in one atomic transaction.
+    Create a student account, organization registry record and immutable
+    manager-assigned academic profile in one transaction.
+
+    Student status mapping:
+      active    -> VERIFIED + active account
+      inactive  -> PENDING + inactive account
+      suspended -> VERIFIED + inactive account
     """
 
     national_id = normalize_national_id(data["national_id"])
     national_id_hash = hash_national_id(national_id)
-
-    # Student login identifier: STU + HMAC national ID
     username = "STU:" + national_id_hash
-
-    # National ID is the temporary password.
     password_hash = make_password(national_id)
+
+    requested_status = data.get("status", "active")
+    status_values = {
+        "active": ("VERIFIED", True, True),
+        "inactive": ("PENDING", False, False),
+        "suspended": ("VERIFIED", False, True),
+    }
+
+    if requested_status not in status_values:
+        raise ValidationError({"status": "وضعیت دانشجو معتبر نیست."})
+
+    verification_status, user_is_active, has_claimed = status_values[
+        requested_status
+    ]
 
     try:
         with transaction.atomic():
             with connection.cursor() as cursor:
-
-                # 1. Verify organization and local admin access.
+                # Verify active administrator membership for this organization.
                 cursor.execute(
                     """
                     SELECT o.id
@@ -111,34 +124,27 @@ def create_student(
                     """,
                     [organization_id, created_by],
                 )
-
                 if cursor.fetchone() is None:
                     raise PermissionDenied(
                         "شما دسترسی فعال برای ثبت دانشجو در این مجموعه ندارید."
                     )
 
-                # 2. Check duplicate student information in organization.
+                # Uniqueness checks inside the organization.
                 cursor.execute(
                     """
                     SELECT
                         EXISTS (
-                            SELECT 1
-                            FROM public.student_registry
-                            WHERE organization_id = %s
-                              AND student_number = %s
+                            SELECT 1 FROM public.student_registry
+                            WHERE organization_id = %s AND student_number = %s
                         ),
                         EXISTS (
-                            SELECT 1
-                            FROM public.student_registry
-                            WHERE organization_id = %s
-                              AND national_id_hash = %s
+                            SELECT 1 FROM public.student_registry
+                            WHERE organization_id = %s AND national_id_hash = %s
                         ),
                         EXISTS (
-                            SELECT 1
-                            FROM public.student_registry
+                            SELECT 1 FROM public.student_registry
                             WHERE organization_id = %s
-                              AND LOWER(TRIM(student_email)) =
-                                  LOWER(TRIM(%s))
+                              AND LOWER(TRIM(student_email)) = LOWER(TRIM(%s))
                         )
                     """,
                     [
@@ -150,58 +156,44 @@ def create_student(
                         data["student_email"],
                     ],
                 )
-
-                number_exists, national_id_exists, email_exists = (
-                    cursor.fetchone()
-                )
+                number_exists, national_id_exists, email_exists = cursor.fetchone()
 
                 if number_exists:
                     raise ValidationError({
-                        "student_number": "این شماره دانشجویی قبلاً ثبت شده است."
+                        "studentNumber": "این شماره دانشجویی قبلاً ثبت شده است."
                     })
-
                 if national_id_exists:
                     raise ValidationError({
-                        "national_id": "این کد ملی قبلاً در این مجموعه ثبت شده است."
+                        "nationalId": "این کد ملی قبلاً در این مجموعه ثبت شده است."
                     })
-
                 if email_exists:
                     raise ValidationError({
-                        "student_email": "این ایمیل قبلاً در این مجموعه ثبت شده است."
+                        "email": "این ایمیل قبلاً در این مجموعه ثبت شده است."
                     })
 
-                # 3. Check whether this national ID already has an account.
                 cursor.execute(
-                    """
-                    SELECT id
-                    FROM public.users
-                    WHERE username = %s
-                    """,
+                    "SELECT id FROM public.users WHERE username = %s",
                     [username],
                 )
-
                 if cursor.fetchone():
                     raise ValidationError({
-                        "national_id": "این کد ملی قبلاً برای یک حساب دانشجویی استفاده شده است."
+                        "nationalId": "این کد ملی قبلاً برای یک حساب دانشجویی استفاده شده است."
                     })
 
-                # 4. Check global email uniqueness.
                 cursor.execute(
                     """
                     SELECT id
                     FROM public.users
-                    WHERE LOWER(TRIM(email)) =
-                          LOWER(TRIM(%s))
+                    WHERE LOWER(TRIM(email)) = LOWER(TRIM(%s))
                     """,
                     [data["student_email"]],
                 )
-
                 if cursor.fetchone():
                     raise ValidationError({
-                        "student_email": "این ایمیل قبلاً برای یک حساب کاربری ثبت شده است."
+                        "email": "این ایمیل قبلاً برای یک حساب کاربری ثبت شده است."
                     })
 
-                # 5. Create student user account.
+                # Create the account. The initial password remains the national ID.
                 cursor.execute(
                     """
                     INSERT INTO public.users (
@@ -215,11 +207,7 @@ def create_student(
                         role,
                         must_change_password
                     )
-                    VALUES (
-                        %s, %s, %s, %s,
-                        FALSE, FALSE, %s,
-                        'STUDENT', TRUE
-                    )
+                    VALUES (%s, %s, %s, %s, FALSE, %s, %s, 'STUDENT', TRUE)
                     RETURNING id
                     """,
                     [
@@ -227,13 +215,13 @@ def create_student(
                         data["last_name"],
                         data["student_email"],
                         password_hash,
+                        user_is_active,
                         username,
                     ],
                 )
-
                 user_id = cursor.fetchone()[0]
 
-                # 6. Create student registry record.
+                # Create the registry row. VERIFIED rows require claimed_at.
                 cursor.execute(
                     """
                     INSERT INTO public.student_registry (
@@ -250,26 +238,10 @@ def create_student(
                         claimed_at
                     )
                     VALUES (
-                        %s, %s, %s, %s, %s,
-                        %s, %s, %s,
-                        'PENDING',
-                        %s,
-                        NULL
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END
                     )
-                    RETURNING
-                        id,
-                        organization_id,
-                        first_name,
-                        last_name,
-                        student_number,
-                        phone_number,
-                        student_email,
-                        user_id,
-                        verification_status,
-                        created_by,
-                        claimed_at,
-                        created_at,
-                        updated_at
+                    RETURNING id
                     """,
                     [
                         organization_id,
@@ -280,52 +252,252 @@ def create_student(
                         data["phone_number"],
                         data["student_email"],
                         user_id,
+                        verification_status,
                         created_by,
+                        has_claimed,
+                    ],
+                )
+                student_id = cursor.fetchone()[0]
+
+                # Gender and academic data are assigned by the organization admin.
+                cursor.execute(
+                    """
+                    INSERT INTO public.student_profiles (
+                        user_id,
+                        major,
+                        degree,
+                        entry_year,
+                        gender
+                    )
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    [
+                        user_id,
+                        data["major"],
+                        data["degree"],
+                        data["entry_year"],
+                        data["gender"],
                     ],
                 )
 
-                student = _row_to_dict(
-                    cursor,
-                    cursor.fetchone(),
+                log_activity(
+                    cursor=cursor,
+                    actor_user_id=created_by,
+                    actor_role="ORGANIZATION_ADMIN",
+                    action="ORGANIZATION_STUDENT_CREATED",
+                    entity_type="STUDENT_REGISTRY",
+                    entity_id=student_id,
+                    organization_id=organization_id,
+                    changes={
+                        "status": {"old": None, "new": requested_status},
+                        "gender": {"old": None, "new": data["gender"]},
+                    },
                 )
 
-                # National ID and password hash are never returned.
-                student["username"] = username
-                student["must_change_password"] = True
-                student["user_is_active"] = False
-
-                return student
+        return get_organization_student(
+            organization_id=organization_id,
+            student_id=student_id,
+        )
 
     except IntegrityError as exc:
         cause = getattr(exc, "__cause__", None)
         diagnostic = getattr(cause, "diag", None)
-        constraint = getattr(
-            diagnostic,
-            "constraint_name",
-            None,
-        )
+        constraint = getattr(diagnostic, "constraint_name", None)
 
         if constraint == "uq_users_username":
             raise ValidationError({
-                "national_id": "برای این کد ملی حساب کاربری وجود دارد."
+                "nationalId": "برای این کد ملی حساب کاربری وجود دارد."
             }) from exc
-
         if constraint == "uq_users_email":
             raise ValidationError({
-                "student_email": "این ایمیل قبلاً ثبت شده است."
+                "email": "این ایمیل قبلاً ثبت شده است."
             }) from exc
-
         if constraint == "uq_student_registry_org_number":
             raise ValidationError({
-                "student_number": "این شماره دانشجویی قبلاً ثبت شده است."
+                "studentNumber": "این شماره دانشجویی قبلاً ثبت شده است."
             }) from exc
-
         if constraint == "uq_student_registry_org_national_id":
             raise ValidationError({
-                "national_id": "این کد ملی قبلاً ثبت شده است."
+                "nationalId": "این کد ملی قبلاً ثبت شده است."
             }) from exc
-
         raise
+
+_ORGANIZATION_STUDENT_FROM_SQL = """
+    FROM public.student_registry sr
+    INNER JOIN public.users u
+        ON u.id = sr.user_id
+    LEFT JOIN public.student_profiles sp
+        ON sp.user_id = sr.user_id
+    LEFT JOIN LATERAL (
+        SELECT
+            br.id AS reservation_id,
+            r.room_number,
+            b.name AS building_name
+        FROM public.bed_reservations br
+        INNER JOIN public.beds bd ON bd.id = br.bed_id
+        INNER JOIN public.rooms r ON r.id = bd.room_id
+        INNER JOIN public.blocks b ON b.id = r.block_id
+        WHERE br.student_profile_id = sp.id
+          AND br.status = 'APPROVED'
+          AND br.start_date <= CURRENT_DATE
+          AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+        ORDER BY br.start_date DESC, br.id DESC
+        LIMIT 1
+    ) active_stay ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT br.id AS reservation_id
+        FROM public.bed_reservations br
+        WHERE br.student_profile_id = sp.id
+          AND br.status = 'PENDING'
+        ORDER BY br.created_at DESC, br.id DESC
+        LIMIT 1
+    ) pending_stay ON TRUE
+"""
+
+_ORGANIZATION_STUDENT_SELECT_SQL = """
+    SELECT
+        sr.id,
+        sr.organization_id,
+        sr.first_name,
+        sr.last_name,
+        sr.student_number,
+        sr.phone_number,
+        sr.student_email,
+        sr.user_id,
+        sr.verification_status,
+        sr.created_at,
+        sr.updated_at,
+        u.is_active AS user_is_active,
+        u.must_change_password,
+        sp.major,
+        sp.degree,
+        sp.entry_year,
+        sp.gender,
+        active_stay.reservation_id AS active_reservation_id,
+        active_stay.room_number,
+        active_stay.building_name,
+        pending_stay.reservation_id AS pending_reservation_id
+"""
+
+_DEGREE_LABELS = {
+    "ASSOCIATE": "کاردانی",
+    "BACHELOR": "کارشناسی",
+    "MASTER": "کارشناسی ارشد",
+    "DOCTORATE": "دکتری",
+}
+
+
+def _organization_student_payload(row):
+    """Convert database columns to the exact camelCase student UI contract."""
+
+    verification_status = row["verification_status"]
+    user_is_active = bool(row["user_is_active"])
+
+    if verification_status in ("PENDING", "REVOKED"):
+        status = "inactive"
+    elif user_is_active:
+        status = "active"
+    else:
+        status = "suspended"
+
+    if row.get("active_reservation_id") is not None:
+        accommodation_status = "accommodated"
+    elif row.get("pending_reservation_id") is not None:
+        accommodation_status = "waiting"
+    else:
+        accommodation_status = "not-accommodated"
+
+    gender_value = row.get("gender")
+    gender = (
+        gender_value.lower()
+        if gender_value in ("MALE", "FEMALE")
+        else None
+    )
+
+    created_at = row.get("created_at")
+    if created_at is not None and hasattr(created_at, "isoformat"):
+        created_at = created_at.isoformat()
+
+    payload = {
+        "id": str(row["id"]),
+        "studentNumber": row["student_number"],
+        "firstName": row["first_name"],
+        "lastName": row["last_name"],
+        "email": row["student_email"],
+        "phone": row["phone_number"],
+        "gender": gender,
+        "major": row.get("major") or "",
+        "degree": _DEGREE_LABELS.get(row.get("degree"), ""),
+        "entryYear": row.get("entry_year"),
+        "status": status,
+        "accommodationStatus": accommodation_status,
+        "createdAt": created_at,
+    }
+
+    if row.get("building_name") is not None:
+        payload["buildingName"] = row["building_name"]
+    if row.get("room_number") is not None:
+        payload["roomNumber"] = row["room_number"]
+
+    # nationalId is intentionally omitted: only its HMAC is stored.
+    return payload
+
+
+def _organization_student_where(filters):
+    # Revoked registrations are soft-deleted and stay out of the active admin list.
+    clauses = [
+        "sr.organization_id = %s",
+        "sr.verification_status <> 'REVOKED'",
+    ]
+    params = [filters["organization_id"]]
+
+    search = filters.get("search")
+    if search:
+        clauses.append(
+            """(
+                sr.first_name ILIKE %s
+                OR sr.last_name ILIKE %s
+                OR (sr.first_name || ' ' || sr.last_name) ILIKE %s
+                OR sr.student_number ILIKE %s
+                OR sr.phone_number ILIKE %s
+                OR sr.student_email ILIKE %s
+            )"""
+        )
+        term = f"%{search}%"
+        params.extend([term, term, term, term, term, term])
+
+    status_filter = filters.get("status")
+    if status_filter == "active":
+        clauses.append(
+            "sr.verification_status = 'VERIFIED' AND u.is_active = TRUE"
+        )
+    elif status_filter == "suspended":
+        clauses.append(
+            "sr.verification_status = 'VERIFIED' AND u.is_active = FALSE"
+        )
+    elif status_filter == "inactive":
+        clauses.append("sr.verification_status = 'PENDING'")
+
+    gender = filters.get("gender")
+    if gender:
+        clauses.append("sp.gender = %s")
+        params.append(gender.upper())
+
+    accommodation = filters.get("accommodation")
+    if accommodation == "accommodated":
+        clauses.append("active_stay.reservation_id IS NOT NULL")
+    elif accommodation == "waiting":
+        clauses.append(
+            "active_stay.reservation_id IS NULL "
+            "AND pending_stay.reservation_id IS NOT NULL"
+        )
+    elif accommodation == "not-accommodated":
+        clauses.append(
+            "active_stay.reservation_id IS NULL "
+            "AND pending_stay.reservation_id IS NULL"
+        )
+
+    return " AND ".join(clauses), params
 
 
 def get_organization_students(
@@ -333,104 +505,72 @@ def get_organization_students(
     organization_id,
     page=1,
     page_size=10,
+    search=None,
+    status=None,
+    accommodation=None,
+    gender=None,
 ):
-    """
-    Retrieve students belonging to an organization.
-    Supports pagination and uses raw SQL.
-    """
+    """Return paginated organization students in camelCase UI format."""
 
-    # 1. Validate pagination.
     if page < 1:
         raise ValueError("Page must be greater than zero.")
-
     if not 1 <= page_size <= 100:
-        raise ValueError(
-            "Page size must be between 1 and 100."
-        )
+        raise ValueError("Page size must be between 1 and 100.")
 
+    where_sql, params = _organization_student_where({
+        "organization_id": organization_id,
+        "search": search,
+        "status": status,
+        "accommodation": accommodation,
+        "gender": gender,
+    })
     offset = (page - 1) * page_size
 
     with connection.cursor() as cursor:
-
-        # 2. Count students in the organization.
         cursor.execute(
-            """
-            SELECT COUNT(*)
-            FROM public.student_registry
-            WHERE organization_id = %s
-            """,
-            [organization_id],
+            "SELECT COUNT(*) " + _ORGANIZATION_STUDENT_FROM_SQL
+            + " WHERE " + where_sql,
+            params,
         )
-
         total_count = cursor.fetchone()[0]
 
-        # 3. Retrieve students and their account status.
         cursor.execute(
-            """
-            SELECT
-                sr.id,
-                sr.organization_id,
-                sr.first_name,
-                sr.last_name,
-                sr.student_number,
-                sr.phone_number,
-                sr.student_email,
-                sr.user_id,
-                sr.verification_status,
-                u.is_active AS user_is_active,
-                u.must_change_password,
-                sr.created_by,
-                sr.claimed_at,
-                sr.created_at,
-                sr.updated_at
-
-            FROM public.student_registry sr
-
-            INNER JOIN public.users u
-                ON u.id = sr.user_id
-
-            WHERE sr.organization_id = %s
-
-            ORDER BY
-                sr.created_at DESC,
-                sr.id DESC
-
-            LIMIT %s
-            OFFSET %s
-            """,
-            [organization_id, page_size, offset],
+            _ORGANIZATION_STUDENT_SELECT_SQL
+            + _ORGANIZATION_STUDENT_FROM_SQL
+            + " WHERE " + where_sql
+            + " ORDER BY sr.created_at DESC, sr.id DESC LIMIT %s OFFSET %s",
+            [*params, page_size, offset],
         )
+        columns = [column[0] for column in cursor.description]
+        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
 
-        rows = cursor.fetchall()
-
-        columns = [
-            column[0]
-            for column in cursor.description
-        ]
-
-        students = [
-            dict(zip(columns, row))
-            for row in rows
-        ]
-
-    # 4. Calculate pagination metadata.
-    total_pages = (
-        (total_count + page_size - 1) // page_size
-    )
-
+    total_pages = (total_count + page_size - 1) // page_size
     return {
         "count": total_count,
         "page": page,
-        "page_size": page_size,
-        "total_pages": total_pages,
-        "next_page": (
-            page + 1 if page < total_pages else None
-        ),
-        "previous_page": (
-            page - 1 if 1 < page <= total_pages else None
-        ),
-        "students": students,
+        "pageSize": page_size,
+        "totalPages": total_pages,
+        "nextPage": page + 1 if page < total_pages else None,
+        "previousPage": page - 1 if 1 < page <= total_pages else None,
+        "students": [_organization_student_payload(row) for row in rows],
     }
+
+
+def get_organization_student(*, organization_id, student_id):
+    """Retrieve one student registry record within the requested organization."""
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            _ORGANIZATION_STUDENT_SELECT_SQL
+            + _ORGANIZATION_STUDENT_FROM_SQL
+            + " WHERE sr.organization_id = %s AND sr.id = %s",
+            [organization_id, student_id],
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise NotFound("دانشجو در این مجموعه پیدا نشد.")
+        columns = [column[0] for column in cursor.description]
+        return _organization_student_payload(dict(zip(columns, row)))
 
 def _ensure_student_account(cursor, user_id, lock=False):
     """
@@ -747,7 +887,6 @@ def save_student_profile(
                     major = %s,
                     degree = %s,
                     entry_year = %s,
-                    gender = %s,
                     description = %s,
                     father_name = %s,
                     birth_date = %s,
@@ -760,7 +899,6 @@ def save_student_profile(
                     updated_profile["major"],
                     updated_profile["degree"],
                     updated_profile["entry_year"],
-                    updated_profile["gender"],
                     updated_profile["description"],
                     updated_profile["father_name"],
                     updated_profile["birth_date"],
@@ -778,6 +916,20 @@ def save_student_profile(
                 )
                 for field in LIFESTYLE_FIELDS
             }
+
+            # 7.1 Normalize JSONB array fields.
+# Database JSONB values may be returned as JSON strings.
+            for field in ("sensitivities", "interests"):
+                try:
+                    updated_lifestyle[field] = _jsonb_array(
+                        updated_lifestyle[field]
+                    )
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    raise ValidationError({
+                        f"lifestyle.{field}": (
+                            "مقدار این فیلد باید یک آرایه معتبر باشد."
+                        )
+                    })
 
             # 8. Calculate completion.
             completion = _get_profile_completion(
@@ -979,3 +1131,418 @@ def block_organization_student(
                 "user_is_active": False,
                 "already_blocked": False,
             }
+
+def update_organization_student(
+    *,
+    organization_id,
+    student_id,
+    data,
+    actor_user_id,
+    actor_role,
+):
+    """Update editable registration/academic data and status for one org student."""
+
+    registry_fields = {
+        "first_name",
+        "last_name",
+        "student_number",
+        "phone_number",
+        "student_email",
+    }
+    profile_fields = {"major", "degree", "entry_year", "gender"}
+    requested_status = data.get("status")
+    updates = {key: value for key, value in data.items() if key in registry_fields | profile_fields}
+
+    if not updates and requested_status is None:
+        raise ValidationError("حداقل یک فیلد برای ویرایش ارسال کنید.")
+
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT
+                        sr.id, sr.user_id, sr.first_name, sr.last_name,
+                        sr.student_number, sr.phone_number, sr.student_email,
+                        sr.verification_status, sr.claimed_at,
+                        u.is_active AS user_is_active,
+                        u.email AS user_email,
+                        u.must_change_password,
+                        sp.id AS student_profile_id,
+                        sp.major, sp.degree, sp.entry_year, sp.gender
+                    FROM public.student_registry sr
+                    JOIN public.users u ON u.id = sr.user_id
+                    LEFT JOIN public.student_profiles sp ON sp.user_id = sr.user_id
+                    WHERE sr.organization_id = %s AND sr.id = %s
+                    FOR UPDATE OF sr, u
+                    """,
+                    [organization_id, student_id],
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise NotFound("دانشجو در این مجموعه پیدا نشد.")
+                old = _row_to_dict(cursor, row)
+
+                if old["verification_status"] == "REVOKED":
+                    raise ValidationError(
+                        "ثبت‌نام این دانشجو از مجموعه حذف شده است و از مسیر ویرایش قابل فعال‌سازی نیست."
+                    )
+
+                # Gender is assigned by the organization admin. It may be set
+                # once for legacy rows where it is NULL, but never changed later.
+                if "gender" in updates:
+                    current_gender = old.get("gender")
+                    requested_gender = updates["gender"]
+                    if current_gender is not None and current_gender != requested_gender:
+                        raise ValidationError({
+                            "gender": "جنسیت پس از ثبت اولیه قابل تغییر نیست."
+                        })
+
+                actual_updates = {
+                    key: value for key, value in updates.items()
+                    if old.get(key) != value
+                }
+
+                if "student_number" in actual_updates:
+                    cursor.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM public.student_registry
+                            WHERE organization_id = %s
+                              AND student_number = %s
+                              AND id <> %s
+                        )
+                        """,
+                        [organization_id, actual_updates["student_number"], student_id],
+                    )
+                    if cursor.fetchone()[0]:
+                        raise ValidationError({
+                            "studentNumber": "این شماره دانشجویی قبلاً در این مجموعه ثبت شده است."
+                        })
+
+                if "student_email" in actual_updates:
+                    new_email = actual_updates["student_email"]
+                    cursor.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM public.student_registry
+                            WHERE organization_id = %s
+                              AND LOWER(TRIM(student_email)) = LOWER(TRIM(%s))
+                              AND id <> %s
+                        )
+                        """,
+                        [organization_id, new_email, student_id],
+                    )
+                    if cursor.fetchone()[0]:
+                        raise ValidationError({
+                            "email": "این ایمیل قبلاً در این مجموعه ثبت شده است."
+                        })
+
+                    cursor.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM public.users
+                            WHERE LOWER(TRIM(email)) = LOWER(TRIM(%s))
+                              AND id <> %s
+                        )
+                        """,
+                        [new_email, old["user_id"]],
+                    )
+                    if cursor.fetchone()[0]:
+                        raise ValidationError({
+                            "email": "این ایمیل قبلاً برای حساب دیگری ثبت شده است."
+                        })
+
+                registry_updates = {
+                    key: value for key, value in actual_updates.items()
+                    if key in registry_fields
+                }
+                if requested_status is not None:
+                    status_map = {
+                        "active": ("VERIFIED", True, True),
+                        "inactive": ("PENDING", False, False),
+                        "suspended": ("VERIFIED", False, True),
+                    }
+                    if requested_status not in status_map:
+                        raise ValidationError({"status": "وضعیت دانشجو معتبر نیست."})
+                    verification_status, is_active, has_claimed = status_map[requested_status]
+                    cursor.execute(
+                        """
+                        UPDATE public.student_registry
+                        SET verification_status = %s,
+                            claimed_at = CASE
+                                WHEN %s THEN COALESCE(claimed_at, CURRENT_TIMESTAMP)
+                                ELSE NULL
+                            END,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s AND organization_id = %s
+                        """,
+                        [verification_status, has_claimed, student_id, organization_id],
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE public.users
+                        SET is_active = %s, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s AND role = 'STUDENT'
+                        """,
+                        [is_active, old["user_id"]],
+                    )
+
+                if registry_updates:
+                    set_clause = ", ".join(
+                        f"{column} = %s" for column in registry_updates
+                    )
+                    cursor.execute(
+                        f"""
+                        UPDATE public.student_registry
+                        SET {set_clause}, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s AND organization_id = %s
+                        """,
+                        [*registry_updates.values(), student_id, organization_id],
+                    )
+
+                account_updates = {}
+                if "first_name" in actual_updates:
+                    account_updates["first_name"] = actual_updates["first_name"]
+                if "last_name" in actual_updates:
+                    account_updates["last_name"] = actual_updates["last_name"]
+                if "student_email" in actual_updates:
+                    account_updates["email"] = actual_updates["student_email"]
+
+                if account_updates:
+                    set_clause = ", ".join(
+                        f"{column} = %s" for column in account_updates
+                    )
+                    cursor.execute(
+                        f"""
+                        UPDATE public.users
+                        SET {set_clause}, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s AND role = 'STUDENT'
+                        """,
+                        [*account_updates.values(), old["user_id"]],
+                    )
+
+                profile_updates = {
+                    key: value for key, value in actual_updates.items()
+                    if key in profile_fields
+                }
+                if profile_updates:
+                    cursor.execute(
+                        """
+                        INSERT INTO public.student_profiles (user_id)
+                        VALUES (%s)
+                        ON CONFLICT (user_id) DO NOTHING
+                        """,
+                        [old["user_id"]],
+                    )
+                    set_clause = ", ".join(
+                        f"{column} = %s" for column in profile_updates
+                    )
+                    cursor.execute(
+                        f"""
+                        UPDATE public.student_profiles
+                        SET {set_clause}, updated_at = CURRENT_TIMESTAMP
+                        WHERE user_id = %s
+                        """,
+                        [*profile_updates.values(), old["user_id"]],
+                    )
+
+                changes = {
+                    key: {"old": old.get(key), "new": value}
+                    for key, value in actual_updates.items()
+                }
+                if requested_status is not None:
+                    old_status = (
+                        "inactive" if old["verification_status"] in ("PENDING", "REVOKED")
+                        else "active" if old["user_is_active"]
+                        else "suspended"
+                    )
+                    changes["status"] = {"old": old_status, "new": requested_status}
+
+                if changes:
+                    log_activity(
+                        cursor=cursor,
+                        actor_user_id=actor_user_id,
+                        actor_role=actor_role,
+                        action="ORGANIZATION_STUDENT_UPDATED",
+                        entity_type="STUDENT_REGISTRY",
+                        entity_id=student_id,
+                        organization_id=organization_id,
+                        changes=changes,
+                    )
+
+        return get_organization_student(
+            organization_id=organization_id,
+            student_id=student_id,
+        )
+
+    except IntegrityError as exc:
+        cause = getattr(exc, "__cause__", None)
+        diagnostic = getattr(cause, "diag", None)
+        constraint = getattr(diagnostic, "constraint_name", None)
+        if constraint == "uq_student_registry_org_number":
+            raise ValidationError({
+                "studentNumber": "این شماره دانشجویی قبلاً ثبت شده است."
+            }) from exc
+        if constraint == "uq_student_registry_org_email":
+            raise ValidationError({
+                "email": "این ایمیل قبلاً ثبت شده است."
+            }) from exc
+        if constraint == "uq_users_email":
+            raise ValidationError({
+                "email": "این ایمیل قبلاً برای حساب دیگری ثبت شده است."
+            }) from exc
+        raise
+
+
+def delete_organization_student(
+    *, organization_id, student_id, actor_user_id, actor_role
+):
+    """Soft-delete a student registry record without destroying history."""
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT sr.user_id, sr.verification_status, sp.id AS student_profile_id
+                FROM public.student_registry sr
+                LEFT JOIN public.student_profiles sp ON sp.user_id = sr.user_id
+                WHERE sr.organization_id = %s AND sr.id = %s
+                FOR UPDATE OF sr
+                """,
+                [organization_id, student_id],
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFound("دانشجو در این مجموعه پیدا نشد.")
+            student = _row_to_dict(cursor, row)
+
+            if student["verification_status"] == "REVOKED":
+                return {"studentId": str(student_id), "alreadyDeleted": True}
+
+            if student["student_profile_id"] is not None:
+                cursor.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM public.bed_reservations br
+                        WHERE br.student_profile_id = %s
+                          AND (
+                              br.status = 'PENDING'
+                              OR (
+                                  br.status = 'APPROVED'
+                                  AND (
+                                      br.end_date IS NULL
+                                      OR br.end_date >= CURRENT_DATE
+                                  )
+                              )
+                          )
+                    )
+                    """,
+                    [student["student_profile_id"]],
+                )
+                if cursor.fetchone()[0]:
+                    raise ValidationError(
+                        "دانشجو رزرو در انتظار یا رزرو تأییدشده جاری/آینده دارد؛ ابتدا وضعیت رزرو را تعیین کنید."
+                    )
+
+            cursor.execute(
+                """
+                UPDATE public.student_registry
+                SET verification_status = 'REVOKED',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND organization_id = %s
+                """,
+                [student_id, organization_id],
+            )
+
+            # Because users.is_active is account-wide, do not disable an account
+            # if it still has another VERIFIED organization registration.
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM public.student_registry
+                    WHERE user_id = %s
+                      AND verification_status = 'VERIFIED'
+                )
+                """,
+                [student["user_id"]],
+            )
+            has_other_verified_registration = cursor.fetchone()[0]
+            if not has_other_verified_registration:
+                cursor.execute(
+                    """
+                    UPDATE public.users
+                    SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s AND role = 'STUDENT'
+                    """,
+                    [student["user_id"]],
+                )
+
+            log_activity(
+                cursor=cursor,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                action="ORGANIZATION_STUDENT_DELETED",
+                entity_type="STUDENT_REGISTRY",
+                entity_id=student_id,
+                organization_id=organization_id,
+                changes={"verification_status": {
+                    "old": student["verification_status"],
+                    "new": "REVOKED",
+                }},
+            )
+
+    return {"studentId": str(student_id), "alreadyDeleted": False}
+
+
+def unblock_organization_student(
+    *, organization_id, student_id, actor_user_id, actor_role
+):
+    """Reactivate a VERIFIED student account blocked by an organization admin."""
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT sr.user_id, sr.verification_status, u.is_active
+                FROM public.student_registry sr
+                JOIN public.users u ON u.id = sr.user_id
+                WHERE sr.organization_id = %s AND sr.id = %s
+                FOR UPDATE OF sr, u
+                """,
+                [organization_id, student_id],
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFound("دانشجو در این مجموعه پیدا نشد.")
+            student = _row_to_dict(cursor, row)
+
+            if student["verification_status"] != "VERIFIED":
+                raise ValidationError(
+                    "فقط دانشجوی تأییدشده‌ای که مسدود شده باشد قابل رفع مسدودی است."
+                )
+
+            already_active = bool(student["is_active"])
+            if not already_active:
+                cursor.execute(
+                    """
+                    UPDATE public.users
+                    SET is_active = TRUE, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s AND role = 'STUDENT'
+                    """,
+                    [student["user_id"]],
+                )
+                log_activity(
+                    cursor=cursor,
+                    actor_user_id=actor_user_id,
+                    actor_role=actor_role,
+                    action="ORGANIZATION_STUDENT_UNBLOCKED",
+                    entity_type="STUDENT_REGISTRY",
+                    entity_id=student_id,
+                    organization_id=organization_id,
+                    changes={"is_active": {"old": False, "new": True}},
+                )
+
+    return {"studentId": str(student_id), "alreadyActive": already_active}
