@@ -85,6 +85,7 @@ class LoginView(APIView):
                     "email": user.email,
                     "role": user.role,
                     "must_change_password": user.must_change_password,
+                    "must_complete_profile": user.must_complete_profile,
                 },
             },
             status=status.HTTP_200_OK,

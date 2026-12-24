@@ -5,13 +5,14 @@ from django.db import connection, transaction
 
 from rest_framework.exceptions import AuthenticationFailed, ValidationError
 
-from accounts.authentication import SQLUser
+from accounts.authentication import (
+    SQLUser,
+    get_must_complete_profile,
+)
 from accounts.security import (
     hash_national_id,
     normalize_national_id,
 )
-
-
 
 def invalid_credentials():
     return AuthenticationFailed(
@@ -381,15 +382,17 @@ def authenticate_user(
 
         # 9. Return lightweight SQL user.
         return SQLUser(
-            user_id=user_id,
-            username=db_username,
-            first_name=first_name,
-            last_name=last_name,
-            email=db_email,
-            role=role,
-            is_active=is_active,
-            must_change_password=must_change_password,
-        )
+                user_id=user_id,
+                username=db_username,
+                first_name=first_name,
+                last_name=last_name,
+                email=db_email,
+                role=role,
+                is_active=is_active,
+                must_change_password=must_change_password,
+                must_complete_profile=get_must_complete_profile(
+                    user_id=user_id,
+                    role=role,),)
 
 def change_user_password(*, user_id, current_password, new_password):
     with transaction.atomic():
@@ -516,6 +519,7 @@ def get_user_me_details(*, user_id):
             "role": role,
             "is_active": is_active,
             "must_change_password": must_change_password,
+            "must_complete_profile": False,
             "email_verified_at": email_verified_at,
             "last_login_at": last_login_at,
             "created_at": created_at,
@@ -612,6 +616,8 @@ def get_user_me_details(*, user_id):
                     "lifestyle.is_completed",
                 ],
             }
+
+            user_data["must_complete_profile"] = (not profile_completion["is_completed"])
 
             organizations = []
             registrations = []

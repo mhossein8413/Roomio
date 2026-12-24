@@ -7,6 +7,48 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import InvalidToken
 from rest_framework_simplejwt.settings import api_settings
 
+def get_must_complete_profile(*, user_id, role):
+    """
+    Return True when a student must complete their profile.
+    Non-student accounts always return False.
+    """
+
+    if role != "STUDENT":
+        return False
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT NOT EXISTS (
+                SELECT 1
+                FROM public.student_profiles sp
+
+                INNER JOIN public.lifestyle_profiles lp
+                    ON lp.student_profile_id = sp.id
+
+                WHERE sp.user_id = %s
+
+                  AND NULLIF(BTRIM(sp.major), '') IS NOT NULL
+                  AND NULLIF(BTRIM(sp.degree), '') IS NOT NULL
+                  AND sp.entry_year IS NOT NULL
+
+                  AND NULLIF(BTRIM(lp.sleep_schedule), '') IS NOT NULL
+                  AND lp.cleanliness_sensitivity IS NOT NULL
+                  AND lp.noise_tolerance IS NOT NULL
+                  AND NULLIF(BTRIM(lp.study_habits), '') IS NOT NULL
+                  AND lp.social_level IS NOT NULL
+                  AND NULLIF(BTRIM(lp.smoking_habit), '') IS NOT NULL
+
+                  AND lp.is_completed = TRUE
+                  AND lp.completed_at IS NOT NULL
+            )
+            """,
+            [user_id],
+        )
+
+        result = cursor.fetchone()
+
+    return bool(result and result[0])
 
 class SQLUser:
     """
@@ -23,6 +65,7 @@ class SQLUser:
         role,
         is_active,
         must_change_password,
+        must_complete_profile=False,
     ):
         self.id = user_id
         self.pk = user_id
@@ -35,6 +78,7 @@ class SQLUser:
         self.role = role
         self.is_active = is_active
         self.must_change_password = must_change_password
+        self.must_complete_profile = bool(must_complete_profile)
 
     @property
     def is_authenticated(self):
@@ -49,7 +93,6 @@ class SQLUser:
 
     def __str__(self):
         return f"{self.first_name} {self.last_name}".strip()
-
 
 class RawSQLJWTAuthentication(JWTAuthentication):
     """
@@ -144,13 +187,17 @@ class RawSQLJWTAuthentication(JWTAuthentication):
                 code="invalid_user_role",
             )
 
+        must_complete_profile = get_must_complete_profile(
+        user_id=user_id,
+        role=role,)
+
         return SQLUser(
-            user_id=user_id,
-            username=username,
-            first_name=first_name,
-            last_name=last_name,
-            email=email,
-            role=role,
-            is_active=is_active,
-            must_change_password=must_change_password,
-        )
+                user_id=user_id,
+                username=username,
+                first_name=first_name,
+                last_name=last_name,
+                email=email,
+                role=role,
+                is_active=is_active,
+                must_change_password=must_change_password,
+                must_complete_profile=must_complete_profile,)
