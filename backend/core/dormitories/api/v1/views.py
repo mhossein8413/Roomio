@@ -114,7 +114,7 @@ class BlockCreateView(APIView):
 
 
 class OrganizationBlockDetailView(APIView):
-    """Retrieve, edit and safely deactivate a block for its organization admin."""
+    """Retrieve, edit and permanently delete a block for its organization admin."""
 
     permission_classes = [IsOrganizationAdmin]
 
@@ -183,28 +183,20 @@ class OrganizationBlockDetailView(APIView):
                 actor_user_id=request.user.id,
             )
         except DatabaseError:
-            logger.exception("Database error while deactivating organization block.")
+            logger.exception("Database error while permanently deleting organization block.")
             return Response(
                 {
                     "success": False,
-                    "message": "خطا در غیرفعال‌سازی بلوک.",
-                    "code": "organization_block_deactivation_failed",
+                    "message": "خطا در حذف کامل بلوک.",
+                    "code": "organization_block_deletion_failed",
                 },
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         return Response(
             {
                 "success": True,
-                "message": (
-                    "بلوک قبلاً غیرفعال شده است."
-                    if result["alreadyDeleted"]
-                    else "بلوک با موفقیت غیرفعال شد."
-                ),
-                "code": (
-                    "organization_block_already_inactive"
-                    if result["alreadyDeleted"]
-                    else "organization_block_deactivated"
-                ),
+                "message": "بلوک و تمام اطلاعات وابسته آن با موفقیت حذف شدند.",
+                "code": "organization_block_deleted",
                 **result,
             },
             status=status.HTTP_200_OK,

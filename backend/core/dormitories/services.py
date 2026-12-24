@@ -41,11 +41,13 @@ def create_block(*, organization_id, actor_user_id, data):
                         EXISTS (
                             SELECT 1 FROM public.blocks
                             WHERE organization_id = %s
+                              AND is_active = TRUE
                               AND LOWER(BTRIM(name)) = LOWER(BTRIM(%s))
                         ),
                         EXISTS (
                             SELECT 1 FROM public.blocks
                             WHERE organization_id = %s
+                              AND is_active = TRUE
                               AND code IS NOT NULL
                               AND LOWER(BTRIM(code)) = LOWER(BTRIM(%s))
                         )
@@ -167,7 +169,9 @@ def _organization_block_payload(cursor, *, organization_id, block_id):
                   )
             ) AS pending_beds
         FROM public.blocks b
-        WHERE b.id = %s AND b.organization_id = %s
+        WHERE b.id = %s
+          AND b.organization_id = %s
+          AND b.is_active = TRUE
         """,
         [block_id, organization_id],
     )
@@ -202,13 +206,14 @@ def _organization_block_payload(cursor, *, organization_id, block_id):
 
 
 def get_organization_blocks(*, organization_id):
-    """Retrieve active and inactive blocks belonging to one organization."""
+    """Retrieve active blocks belonging to one organization."""
     with connection.cursor() as cursor:
         cursor.execute(
             """
             SELECT id
             FROM public.blocks
             WHERE organization_id = %s
+              AND is_active = TRUE
             ORDER BY created_at DESC, id DESC
             """,
             [organization_id],
@@ -279,6 +284,7 @@ def update_organization_block(
                         SELECT EXISTS (
                             SELECT 1 FROM public.blocks
                             WHERE organization_id = %s
+                              AND is_active = TRUE
                               AND id <> %s
                               AND LOWER(BTRIM(name)) = LOWER(BTRIM(%s))
                         )
@@ -296,6 +302,7 @@ def update_organization_block(
                         SELECT EXISTS (
                             SELECT 1 FROM public.blocks
                             WHERE organization_id = %s
+                              AND is_active = TRUE
                               AND id <> %s
                               AND code IS NOT NULL
                               AND LOWER(BTRIM(code)) = LOWER(BTRIM(%s))
@@ -372,7 +379,12 @@ def update_organization_block(
 
 
 def delete_organization_block(*, organization_id, block_id, actor_user_id):
-    """Safely deactivate a block; preserve rooms, beds and all history."""
+    """Permanently delete a block and all records owned by its rooms/beds.
+
+    Blocks with pending reservations, ongoing/future approved stays, or active
+    relocation requests cannot be removed. Historical records tied to a block
+    that is otherwise deletable are removed in FK-safe order.
+    """
     with transaction.atomic():
         with connection.cursor() as cursor:
             _lock_organization_admin(
@@ -382,24 +394,18 @@ def delete_organization_block(*, organization_id, block_id, actor_user_id):
             )
             cursor.execute(
                 """
-                SELECT id, is_active
+                SELECT id
                 FROM public.blocks
                 WHERE id = %s AND organization_id = %s
                 FOR UPDATE
                 """,
                 [block_id, organization_id],
             )
-            block = cursor.fetchone()
-            if block is None:
+            if cursor.fetchone() is None:
                 raise NotFound("بلوک موردنظر در این مجموعه پیدا نشد.")
-            if not block[1]:
-                return {
-                    "blockId": str(block_id),
-                    "isActive": False,
-                    "alreadyDeleted": True,
-                }
 
-            # Pending reservations and current/future approved stays block deactivation.
+            # Never remove a block while a student is waiting for it, staying
+            # in it, or participating in an unresolved relocation workflow.
             cursor.execute(
                 """
                 SELECT EXISTS (
@@ -454,22 +460,147 @@ def delete_organization_block(*, organization_id, block_id, actor_user_id):
                     )
                 })
 
+            deleted_counts = {}
+            room_ids_sql = "SELECT id FROM public.rooms WHERE block_id = %s"
+            bed_ids_sql = """
+                SELECT bd.id
+                FROM public.beds bd
+                JOIN public.rooms r ON r.id = bd.room_id
+                WHERE r.block_id = %s
+            """
+            reservation_ids_sql = """
+                SELECT br.id
+                FROM public.bed_reservations br
+                JOIN public.beds bd ON bd.id = br.bed_id
+                JOIN public.rooms r ON r.id = bd.room_id
+                WHERE r.block_id = %s
+            """
+
+            # Chat messages must be deleted before their conversations.
+            cursor.execute(
+                f"""
+                DELETE FROM public.messages
+                WHERE conversation_id IN (
+                    SELECT rc.id
+                    FROM public.room_conversations rc
+                    WHERE rc.room_id IN ({room_ids_sql})
+                )
+                """,
+                [block_id],
+            )
+            deleted_counts["messages"] = cursor.rowcount
+
+            cursor.execute(
+                f"""
+                DELETE FROM public.room_conversations
+                WHERE room_id IN ({room_ids_sql})
+                """,
+                [block_id],
+            )
+            deleted_counts["conversations"] = cursor.rowcount
+
+            # Tasks may reference either the room or one of its reservations.
+            cursor.execute(
+                f"""
+                DELETE FROM public.room_tasks
+                WHERE room_id IN ({room_ids_sql})
+                   OR assigned_to_reservation_id IN ({reservation_ids_sql})
+                """,
+                [block_id, block_id],
+            )
+            deleted_counts["tasks"] = cursor.rowcount
+
+            cursor.execute(
+                f"""
+                DELETE FROM public.room_amenities
+                WHERE room_id IN ({room_ids_sql})
+                """,
+                [block_id],
+            )
+            deleted_counts["roomAmenities"] = cursor.rowcount
+
+            cursor.execute(
+                f"""
+                DELETE FROM public.room_reviews
+                WHERE reservation_id IN ({reservation_ids_sql})
+                """,
+                [block_id],
+            )
+            deleted_counts["roomReviews"] = cursor.rowcount
+
+            # A student review can connect one reservation in this block to
+            # another reservation elsewhere, so remove the whole review pair.
+            cursor.execute(
+                f"""
+                DELETE FROM public.student_reviews
+                WHERE reviewer_reservation_id IN ({reservation_ids_sql})
+                   OR reviewed_reservation_id IN ({reservation_ids_sql})
+                """,
+                [block_id, block_id],
+            )
+            deleted_counts["studentReviews"] = cursor.rowcount
+
+            # Relocations can reference this block through either side of a
+            # swap, a resulting reservation, or the requested destination bed.
+            cursor.execute(
+                f"""
+                DELETE FROM public.relocation_requests
+                WHERE current_reservation_id IN ({reservation_ids_sql})
+                   OR target_reservation_id IN ({reservation_ids_sql})
+                   OR resulting_reservation_id IN ({reservation_ids_sql})
+                   OR resulting_target_reservation_id IN ({reservation_ids_sql})
+                   OR requested_bed_id IN ({bed_ids_sql})
+                """,
+                [block_id, block_id, block_id, block_id, block_id],
+            )
+            deleted_counts["relocationRequests"] = cursor.rowcount
+
+            cursor.execute(
+                f"""
+                DELETE FROM public.bed_reservations
+                WHERE id IN ({reservation_ids_sql})
+                """,
+                [block_id],
+            )
+            deleted_counts["reservations"] = cursor.rowcount
+
+            cursor.execute(
+                f"""
+                DELETE FROM public.beds
+                WHERE room_id IN ({room_ids_sql})
+                """,
+                [block_id],
+            )
+            deleted_counts["beds"] = cursor.rowcount
+
+            cursor.execute(
+                f"""
+                DELETE FROM public.rooms
+                WHERE block_id = %s
+                """,
+                [block_id],
+            )
+            deleted_counts["rooms"] = cursor.rowcount
+
             cursor.execute(
                 """
-                UPDATE public.blocks
-                SET is_active = FALSE,
-                    updated_at = CURRENT_TIMESTAMP
+                DELETE FROM public.blocks
                 WHERE id = %s AND organization_id = %s
                 RETURNING id
                 """,
                 [block_id, organization_id],
             )
-            cursor.fetchone()
+            deleted_block = cursor.fetchone()
+            if deleted_block is None:
+                raise NotFound("بلوک موردنظر در این مجموعه پیدا نشد.")
+
+            deleted_counts["blocks"] = 1
             return {
                 "blockId": str(block_id),
-                "isActive": False,
-                "alreadyDeleted": False,
+                "deleted": True,
+                "deletedCounts": deleted_counts,
             }
+
 
 def set_existing_block_gender(
     *, organization_id, block_id, actor_user_id, gender
