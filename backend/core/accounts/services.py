@@ -560,6 +560,10 @@ def get_user_me_details(*, user_id):
                     sp.degree,
                     sp.entry_year,
                     sp.gender,
+                    sp.father_name,
+                    sp.birth_date,
+                    sp.sibling_count,
+                    sp.description,
                     sp.profile_image,
 
                     lp.sleep_schedule,
@@ -617,8 +621,6 @@ def get_user_me_details(*, user_id):
                 ],
             }
 
-            user_data["must_complete_profile"] = (not profile_completion["is_completed"])
-
             organizations = []
             registrations = []
 
@@ -633,6 +635,10 @@ def get_user_me_details(*, user_id):
                     "degree": first["degree"],
                     "entry_year": first["entry_year"],
                     "gender": first["gender"],
+                    "father_name": first["father_name"],
+                    "birth_date": first["birth_date"],
+                    "sibling_count": first["sibling_count"],
+                    "description": first["description"],
                     "profile_image": first["profile_image"],
                 }
 
@@ -699,6 +705,12 @@ def get_user_me_details(*, user_id):
                         "type": row["organization_type"],
                         "is_active": row["organization_is_active"],
                     })
+
+            # This value must reflect the final database-backed completion
+            # result, not the initial empty/default profile state above.
+            user_data["must_complete_profile"] = not profile_completion[
+                "is_completed"
+            ]
 
             context["student"] = {
                 "student_profile": profile,

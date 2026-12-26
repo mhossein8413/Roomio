@@ -13,6 +13,55 @@ def _normalize_amenities(value):
             return []
     return value if isinstance(value, list) else []
 
+
+def _set_room_amenity(
+    cursor,
+    *,
+    room_id,
+    amenity_code,
+    enabled,
+    actor_user_id,
+):
+    """Synchronize a boolean room feature with the normalized amenity tables."""
+    cursor.execute(
+        """
+        SELECT id
+        FROM public.amenities
+        WHERE code = %s AND is_active = TRUE
+        LIMIT 1
+        """,
+        [amenity_code],
+    )
+    amenity = cursor.fetchone()
+    if amenity is None:
+        raise ValidationError({
+            "amenities": (
+                f"امکانات پایه {amenity_code} در پایگاه داده ثبت نشده است؛ "
+                "ابتدا migration امکانات اتاق را اجرا کنید."
+            )
+        })
+
+    amenity_id = amenity[0]
+    if enabled:
+        cursor.execute(
+            """
+            INSERT INTO public.room_amenities (
+                room_id, amenity_id, created_by
+            )
+            VALUES (%s, %s, %s)
+            ON CONFLICT (room_id, amenity_id) DO NOTHING
+            """,
+            [room_id, amenity_id, actor_user_id],
+        )
+    else:
+        cursor.execute(
+            """
+            DELETE FROM public.room_amenities
+            WHERE room_id = %s AND amenity_id = %s
+            """,
+            [room_id, amenity_id],
+        )
+
 def create_block(*, organization_id, actor_user_id, data):
     """Create a gender-specific block with code and floor metadata."""
     try:
@@ -769,6 +818,9 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                 room_number = data["room_number"].strip()
                 capacity = int(data["capacity"])
                 facilities = data.get("facilities", [])
+                area_sqm = data.get("area_sqm")
+                balcony = bool(data.get("balcony", False))
+                private_bath = bool(data.get("privateBath", False))
                 requested_status = data.get("status", "available")
                 is_under_maintenance = requested_status == "maintenance"
 
@@ -793,18 +845,21 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     """
                     INSERT INTO public.rooms (
                         block_id, room_number, floor_number, description,
-                        facilities, is_under_maintenance, is_active, created_by
+                        area_sqm, facilities, is_under_maintenance,
+                        is_active, created_by
                     )
-                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, TRUE, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, TRUE, %s)
                     RETURNING id, block_id, room_number, floor_number,
-                              description, facilities, is_under_maintenance,
-                              is_active, created_at, updated_at
+                              description, area_sqm, facilities,
+                              is_under_maintenance, is_active, created_at,
+                              updated_at
                     """,
                     [
                         block_id,
                         room_number,
                         data.get("floor_number"),
                         data.get("description"),
+                        area_sqm,
                         json.dumps(facilities, ensure_ascii=False),
                         is_under_maintenance,
                         actor_user_id,
@@ -812,6 +867,21 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                 )
                 row = cursor.fetchone()
                 room_id = row[0]
+
+                _set_room_amenity(
+                    cursor,
+                    room_id=room_id,
+                    amenity_code="BALCONY",
+                    enabled=balcony,
+                    actor_user_id=actor_user_id,
+                )
+                _set_room_amenity(
+                    cursor,
+                    room_id=room_id,
+                    amenity_code="PRIVATE_BATHROOM",
+                    enabled=private_bath,
+                    actor_user_id=actor_user_id,
+                )
 
                 # Create one independently identified bed per capacity slot.
                 cursor.execute(
@@ -841,7 +911,7 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     for bed in sorted(bed_rows, key=lambda item: int(item[2]))
                 ]
 
-                stored_facilities = row[5]
+                stored_facilities = row[6]
                 if isinstance(stored_facilities, str):
                     stored_facilities = _normalize_amenities(stored_facilities)
 
@@ -852,13 +922,18 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     "buildingId": str(block_id),
                     "number": row[2],
                     "floor": row[3],
+                    "area": float(row[5]) if row[5] is not None else None,
                     "capacity": len(beds),
                     "occupied": 0,
+                    "pending": 0,
+                    "balcony": balcony,
+                    "privateBath": private_bath,
                     "facilities": stored_facilities or [],
                     "status": room_status,
                     "description": row[4],
                     "beds": beds,
-                    "createdAt": row[8],
+                    "createdAt": row[9],
+                    "isActive": bool(row[8]),
                 }
     except IntegrityError as exc:
         cause = getattr(exc, "__cause__", None)
@@ -1142,6 +1217,7 @@ room_base AS (
         r.room_number,
         r.floor_number,
         r.description,
+        r.area_sqm,
         COALESCE(r.facilities, '[]'::jsonb) AS facilities,
         r.is_under_maintenance,
         COALESCE(bc.capacity, 0)::INTEGER AS capacity,
@@ -1362,6 +1438,20 @@ def get_student_rooms(
             room["facilities"] = _normalize_amenities(
                 room.get("facilities")
             )
+            room["roomNumber"] = room.get("room_number")
+            room["floor"] = room.get("floor_number")
+            room["occupied"] = room.get("occupied_beds", 0)
+            room["pending"] = room.get("pending_beds", 0)
+            room["area"] = (
+                float(room["area_sqm"])
+                if room.get("area_sqm") is not None
+                else None
+            )
+            room["balcony"] = bool(room.get("has_balcony"))
+            room["privateBath"] = bool(
+                room.get("has_private_bathroom")
+            )
+            room["status"] = room.get("availability_status")
     total_pages = (
         (total_count + page_size - 1) // page_size
     )
@@ -1420,6 +1510,20 @@ def get_student_room_detail(
         room["facilities"] = _normalize_amenities(
             room.get("facilities")
         )
+        room["roomNumber"] = room.get("room_number")
+        room["floor"] = room.get("floor_number")
+        room["occupied"] = room.get("occupied_beds", 0)
+        room["pending"] = room.get("pending_beds", 0)
+        room["area"] = (
+            float(room["area_sqm"])
+            if room.get("area_sqm") is not None
+            else None
+        )
+        room["balcony"] = bool(room.get("has_balcony"))
+        room["privateBath"] = bool(
+            room.get("has_private_bathroom")
+        )
+        room["status"] = room.get("availability_status")
         # 2. Retrieve active beds and their current status.
         cursor.execute(
             """
@@ -1529,6 +1633,23 @@ def _organization_room_payload(cursor, *, organization_id, block_id, room_id):
             r.room_number,
             r.floor_number,
             r.description,
+            r.area_sqm,
+            EXISTS (
+                SELECT 1
+                FROM public.room_amenities ra
+                JOIN public.amenities a ON a.id = ra.amenity_id
+                WHERE ra.room_id = r.id
+                  AND a.code = 'BALCONY'
+                  AND a.is_active = TRUE
+            ) AS balcony,
+            EXISTS (
+                SELECT 1
+                FROM public.room_amenities ra
+                JOIN public.amenities a ON a.id = ra.amenity_id
+                WHERE ra.room_id = r.id
+                  AND a.code = 'PRIVATE_BATHROOM'
+                  AND a.is_active = TRUE
+            ) AS private_bath,
             COALESCE(r.facilities, '[]'::jsonb) AS facilities,
             r.is_under_maintenance,
             r.is_active,
@@ -1642,6 +1763,13 @@ def _organization_room_payload(cursor, *, organization_id, block_id, room_id):
         "capacity": capacity,
         "occupied": occupied,
         "pending": pending,
+        "area": (
+            float(room["area_sqm"])
+            if room.get("area_sqm") is not None
+            else None
+        ),
+        "balcony": bool(room.get("balcony")),
+        "privateBath": bool(room.get("private_bath")),
         "facilities": facilities,
         "status": status,
         "description": room["description"],
@@ -1914,6 +2042,9 @@ def update_organization_room(
                 if "description" in data:
                     update_fields.append("description = %s")
                     update_values.append(data["description"])
+                if "area_sqm" in data:
+                    update_fields.append("area_sqm = %s")
+                    update_values.append(data["area_sqm"])
                 if "facilities" in data:
                     update_fields.append("facilities = %s::jsonb")
                     update_values.append(json.dumps(data["facilities"], ensure_ascii=False))
@@ -1935,6 +2066,24 @@ def update_organization_room(
                           AND b.organization_id = %s
                         """,
                         update_values,
+                    )
+
+                if "balcony" in data:
+                    _set_room_amenity(
+                        cursor,
+                        room_id=room_id,
+                        amenity_code="BALCONY",
+                        enabled=data["balcony"],
+                        actor_user_id=actor_user_id,
+                    )
+
+                if "privateBath" in data:
+                    _set_room_amenity(
+                        cursor,
+                        room_id=room_id,
+                        amenity_code="PRIVATE_BATHROOM",
+                        enabled=data["privateBath"],
+                        actor_user_id=actor_user_id,
                     )
 
                 return _organization_room_payload(

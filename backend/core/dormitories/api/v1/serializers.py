@@ -1,4 +1,6 @@
 
+from decimal import Decimal
+
 from rest_framework import serializers
 
 
@@ -99,6 +101,24 @@ class RoomCreateSerializer(serializers.Serializer):
     floor_number = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=32767)
 
     capacity = serializers.IntegerField(required=True, min_value=1, max_value=100)
+    area = serializers.DecimalField(
+        required=False,
+        allow_null=True,
+        max_digits=7,
+        decimal_places=2,
+        min_value=Decimal("0.01"),
+    )
+    area_sqm = serializers.DecimalField(
+        required=False,
+        allow_null=True,
+        max_digits=7,
+        decimal_places=2,
+        min_value=Decimal("0.01"),
+        write_only=True,
+    )
+    balcony = serializers.BooleanField(required=False, default=False)
+    privateBath = serializers.BooleanField(required=False, default=False)
+    private_bath = serializers.BooleanField(required=False, write_only=True)
     facilities = serializers.ListField(
         child=serializers.CharField(max_length=100, allow_blank=False),
         required=False,
@@ -132,6 +152,29 @@ class RoomCreateSerializer(serializers.Serializer):
         floor_number = floor if floor is not None else legacy_floor
         if floor_number is None:
             raise serializers.ValidationError({"floor": "طبقه اتاق الزامی است."})
+
+        area_was_sent = "area" in self.initial_data
+        legacy_area_was_sent = "area_sqm" in self.initial_data
+        area = attrs.pop("area", None)
+        legacy_area = attrs.pop("area_sqm", None)
+        if (
+            area_was_sent
+            and legacy_area_was_sent
+            and area != legacy_area
+        ):
+            raise serializers.ValidationError({
+                "area": "فیلدهای area و area_sqm نباید متفاوت باشند."
+            })
+        if area_was_sent or legacy_area_was_sent:
+            attrs["area_sqm"] = area if area_was_sent else legacy_area
+
+        private_bath = attrs.pop("private_bath", None)
+        if private_bath is not None:
+            if "privateBath" in attrs and attrs["privateBath"] != private_bath:
+                raise serializers.ValidationError({
+                    "privateBath": "فیلدهای privateBath و private_bath نباید متفاوت باشند."
+                })
+            attrs["privateBath"] = private_bath
 
         cleaned_facilities = []
         seen = set()
@@ -322,6 +365,24 @@ class RoomUpdateSerializer(serializers.Serializer):
     capacity = serializers.IntegerField(
         required=False, min_value=1, max_value=100
     )
+    area = serializers.DecimalField(
+        required=False,
+        allow_null=True,
+        max_digits=7,
+        decimal_places=2,
+        min_value=Decimal("0.01"),
+    )
+    area_sqm = serializers.DecimalField(
+        required=False,
+        allow_null=True,
+        max_digits=7,
+        decimal_places=2,
+        min_value=Decimal("0.01"),
+        write_only=True,
+    )
+    balcony = serializers.BooleanField(required=False)
+    privateBath = serializers.BooleanField(required=False)
+    private_bath = serializers.BooleanField(required=False, write_only=True)
     facilities = serializers.ListField(
         child=serializers.CharField(max_length=100, allow_blank=False),
         required=False,
@@ -364,6 +425,29 @@ class RoomUpdateSerializer(serializers.Serializer):
         selected_floor = floor if floor is not None else legacy_floor
         if selected_floor is not None or "floor" in self.initial_data or "floor_number" in self.initial_data:
             attrs["floor_number"] = selected_floor
+
+        area_was_sent = "area" in self.initial_data
+        legacy_area_was_sent = "area_sqm" in self.initial_data
+        area = attrs.pop("area", None)
+        legacy_area = attrs.pop("area_sqm", None)
+        if (
+            area_was_sent
+            and legacy_area_was_sent
+            and area != legacy_area
+        ):
+            raise serializers.ValidationError({
+                "area": "فیلدهای area و area_sqm نباید متفاوت باشند."
+            })
+        if area_was_sent or legacy_area_was_sent:
+            attrs["area_sqm"] = area if area_was_sent else legacy_area
+
+        private_bath = attrs.pop("private_bath", None)
+        if private_bath is not None:
+            if "privateBath" in attrs and attrs["privateBath"] != private_bath:
+                raise serializers.ValidationError({
+                    "privateBath": "فیلدهای privateBath و private_bath نباید متفاوت باشند."
+                })
+            attrs["privateBath"] = private_bath
 
         room_status = attrs.pop("roomStatus", None)
         if room_status is not None:

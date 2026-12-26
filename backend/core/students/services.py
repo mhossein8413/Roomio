@@ -768,6 +768,14 @@ def get_student_profile(*, user_id):
         lifestyle=lifestyle,
     )
 
+    # Keep the profile endpoint's completion result consistent with the
+    # authentication and /me checks. The save path calculates the desired
+    # value before writing; this read path also verifies the persisted flag.
+    if not lifestyle["is_completed"] or lifestyle["completed_at"] is None:
+        if "lifestyle.is_completed" not in completion["missing_fields"]:
+            completion["missing_fields"].append("lifestyle.is_completed")
+        completion["is_completed"] = False
+
     return {
         "student": {
             "id": data["user_id"],
