@@ -306,3 +306,28 @@ class PublishedReviewsQuerySerializer(serializers.Serializer):
         if "pageSize" in normalized and "page_size" not in normalized:
             normalized["page_size"] = normalized["pageSize"]
         return super().to_internal_value(normalized)
+
+
+class AIRecommendationsRequestSerializer(serializers.Serializer):
+    """Accept the student's free-text introduction for room/student matching."""
+
+    introduction = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        min_length=5,
+        max_length=2000,
+    )
+
+    def to_internal_value(self, data):
+        normalized = data.copy()
+        # `description` remains an accepted alias for an early frontend form.
+        if "introduction" not in normalized and "description" in normalized:
+            normalized["introduction"] = normalized["description"]
+        return super().to_internal_value(normalized)
+
+    def validate_introduction(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("متن معرفی و ترجیحات خود را وارد کنید.")
+        return value

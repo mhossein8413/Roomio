@@ -13,9 +13,15 @@ from .views import (
     StudentPublishedRoomReviewsView,
     StudentMyPublishedReviewsView,
     StudentPublishedReviewsByStudentView,
+    StudentAIRecommendationsView,
 )
 
 urlpatterns = [
+    path(
+        "ai-matching/recommendations/",
+        StudentAIRecommendationsView.as_view(),
+        name="student-ai-matching-recommendations",
+    ),
     path(
         "reviews/rooms/<int:room_id>/",
         StudentPublishedRoomReviewsView.as_view(),

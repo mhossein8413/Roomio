@@ -173,6 +173,9 @@ REST_FRAMEWORK = {
     ],
 
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_THROTTLE_RATES": {
+        "ai_matching_recommendations": "10/hour",
+    },
 }
 
 SIMPLE_JWT = {
@@ -260,4 +263,18 @@ EMAIL_TIMEOUT = config(
 DEFAULT_FROM_EMAIL = config(
     "DEFAULT_FROM_EMAIL",
     default=EMAIL_HOST_USER,
+)
+
+# Groq AI matching. Keep the API key only in environment/.env.
+GROQ_API_KEY = config("GROQ_API_KEY", default="").strip()
+GROQ_BASE_URL = config(
+    "GROQ_BASE_URL", default="https://api.groq.com/openai/v1"
+).rstrip("/")
+GROQ_MODEL = config("GROQ_MODEL", default="openai/gpt-oss-120b").strip()
+GROQ_TIMEOUT = config("GROQ_TIMEOUT", default=45, cast=int)
+GROQ_MAX_COMPLETION_TOKENS = config(
+    "GROQ_MAX_COMPLETION_TOKENS", default=8192, cast=int
+)
+AI_MATCHING_GROQ_BATCH_SIZE = config(
+    "AI_MATCHING_GROQ_BATCH_SIZE", default=5, cast=int
 )

@@ -14,6 +14,96 @@ def _normalize_amenities(value):
     return value if isinstance(value, list) else []
 
 
+def _build_ai_room_matching_index(room_results, student_results):
+    """Index cached AI percentages by room; expose no student identifiers."""
+    room_results = _normalize_amenities(room_results)
+    student_results = _normalize_amenities(student_results)
+    by_room = {}
+
+    for item in room_results:
+        if not isinstance(item, dict):
+            continue
+        try:
+            room_id = int(item.get("id"))
+            percent = int(item.get("compatibilityPercent"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= percent <= 100:
+            continue
+        by_room[room_id] = {
+            "roomCompatibilityPercent": percent,
+            "roommateCompatibilityPercents": [],
+        }
+
+    for item in student_results:
+        if not isinstance(item, dict):
+            continue
+        try:
+            room_id = int(item.get("roomId"))
+            percent = int(item.get("compatibilityPercent"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= percent <= 100:
+            continue
+        if room_id in by_room:
+            by_room[room_id]["roommateCompatibilityPercents"].append(percent)
+
+    return by_room
+
+
+def _serialize_ai_matching_for_room(room_id, ai_matching_by_room):
+    """Return only room/roommate percentages, or None when no score exists."""
+    try:
+        room_id = int(room_id)
+    except (TypeError, ValueError):
+        return None
+    result = ai_matching_by_room.get(room_id)
+    if result is None:
+        return None
+    return {
+        "roomCompatibilityPercent": result["roomCompatibilityPercent"],
+        "roommateCompatibilityPercents": list(
+            result["roommateCompatibilityPercents"]
+        ),
+    }
+
+
+def _get_student_ai_matching_index(*, user_id, organization_id):
+    """Load the latest stored AI result for the requester and organization."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT room_results, student_results
+            FROM public.student_ai_matching_results
+            WHERE student_user_id = %s
+              AND organization_id = %s
+            ORDER BY generated_at DESC, id DESC
+            LIMIT 1
+            """,
+            [user_id, organization_id],
+        )
+        row = cursor.fetchone()
+
+    if row is None:
+        return {}
+    return _build_ai_room_matching_index(row[0], row[1])
+
+
+def _attach_ai_matching_to_rooms(*, user_id, rooms):
+    """Attach cached scores to student room-list records without PII/reasons."""
+    if not rooms:
+        return
+    organization_id = rooms[0].get("organization_id")
+    ai_matching_by_room = _get_student_ai_matching_index(
+        user_id=user_id,
+        organization_id=organization_id,
+    )
+    for room in rooms:
+        room["aiMatching"] = _serialize_ai_matching_for_room(
+            room.get("id"), ai_matching_by_room
+        )
+
+
 def _set_room_amenity(
     cursor,
     *,
@@ -1452,6 +1542,9 @@ def get_student_rooms(
                 room.get("has_private_bathroom")
             )
             room["status"] = room.get("availability_status")
+
+    _attach_ai_matching_to_rooms(user_id=user_id, rooms=rooms)
+
     total_pages = (
         (total_count + page_size - 1) // page_size
     )
@@ -1588,6 +1681,13 @@ def get_student_room_detail(
     room["rating"] = rating
     room["review_count"] = review_count
     room["beds"] = beds
+    ai_matching_by_room = _get_student_ai_matching_index(
+        user_id=user_id,
+        organization_id=room.get("organization_id"),
+    )
+    room["aiMatching"] = _serialize_ai_matching_for_room(
+        room.get("id"), ai_matching_by_room
+    )
     return {
         "room": room,
         "beds": beds,

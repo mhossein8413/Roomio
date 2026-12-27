@@ -3,10 +3,12 @@ import logging
 from django.db import DatabaseError
 from rest_framework import status
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 
 from students.permissions import IsStudent
 from tenants.permissions import IsOrganizationAdmin
+from interactions.ai_matching import AIProviderError, generate_ai_recommendations
 from interactions.services import (
     create_relocation_request,
     get_student_relocation_requests,
@@ -32,6 +34,7 @@ from .serializers import (
     OrganizationReviewListQuerySerializer,
     OrganizationReviewModerationSerializer,
     PublishedReviewsQuerySerializer,
+    AIRecommendationsRequestSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -910,6 +913,58 @@ class StudentPublishedReviewsByStudentView(APIView):
                 "message": "نظرات منتشرشده دانشجو با موفقیت دریافت شدند.",
                 "code": "student_published_reviews_retrieved",
                 **_student_received_reviews_contract(result),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+class AIRecommendationsThrottle(UserRateThrottle):
+    """Limit expensive external AI calls per authenticated student."""
+
+    scope = "ai_matching_recommendations"
+
+
+class StudentAIRecommendationsView(APIView):
+    """Return the five best rooms and anonymous roommate compatibility scores."""
+
+    permission_classes = [IsStudent]
+    throttle_classes = [AIRecommendationsThrottle]
+
+    def post(self, request):
+        serializer = AIRecommendationsRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            result = generate_ai_recommendations(
+                user_id=request.user.id,
+                introduction=serializer.validated_data["introduction"],
+            )
+        except AIProviderError as exc:
+            logger.warning("AI recommendation provider failure: %s", str(exc))
+            return Response(
+                {
+                    "success": False,
+                    "message": str(exc),
+                    "code": "ai_matching_provider_unavailable",
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except DatabaseError:
+            logger.exception("Database error while preparing AI matching candidates.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت اطلاعات لازم برای پیشنهاد هوشمند.",
+                    "code": "ai_matching_data_retrieval_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "پیشنهادهای هوشمند اتاق و هم‌اتاقی با موفقیت تولید شدند.",
+                "code": "ai_matching_recommendations_generated",
+                **result,
             },
             status=status.HTTP_200_OK,
         )
