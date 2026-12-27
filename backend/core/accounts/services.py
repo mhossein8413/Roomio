@@ -520,6 +520,7 @@ def get_user_me_details(*, user_id):
             "is_active": is_active,
             "must_change_password": must_change_password,
             "must_complete_profile": False,
+            "avatar_url": None,
             "email_verified_at": email_verified_at,
             "last_login_at": last_login_at,
             "created_at": created_at,
@@ -629,6 +630,11 @@ def get_user_me_details(*, user_id):
                 first = rows[0]
 
                 # 3. Student academic and profile information.
+                # Expose the student's profile image at the common /me user level
+                # so the application shell can render the avatar without reading
+                # role-specific nested context.
+                user_data["avatar_url"] = first["profile_image"]
+
                 profile = {
                     "id": first["student_profile_id"],
                     "major": first["major"],

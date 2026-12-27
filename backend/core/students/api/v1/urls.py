@@ -2,6 +2,7 @@ from django.urls import path
 
 from .views import (
     StudentCreateView,
+    StudentDashboardView,
     StudentProfileView,
     OrganizationStudentDetailView,
     OrganizationStudentBlockView,
@@ -9,6 +10,7 @@ from .views import (
 )
 
 urlpatterns = [
+    path("dashboard/", StudentDashboardView.as_view(), name="student-dashboard"),
     path(
         "organizations/<int:organization_id>/students/",
         StudentCreateView.as_view(),

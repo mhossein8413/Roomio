@@ -344,6 +344,27 @@ def _organization_block_payload(cursor, *, organization_id, block_id):
 }
 
 
+def get_organization_block_options(*, organization_id):
+    """Return the lightweight active block list used by organization forms."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT id, name, floor_count
+            FROM public.blocks
+            WHERE organization_id = %s
+              AND is_active = TRUE
+            ORDER BY name, id
+            """,
+            [organization_id],
+        )
+        rows = cursor.fetchall()
+    blocks = [
+        {"id": int(row[0]), "name": row[1], "floors": int(row[2] or 0)}
+        for row in rows
+    ]
+    return {"count": len(blocks), "blocks": blocks}
+
+
 def get_organization_blocks(*, organization_id):
     """Retrieve active blocks belonging to one organization."""
     with connection.cursor() as cursor:

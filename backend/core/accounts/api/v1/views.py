@@ -1,5 +1,6 @@
 import logging
 
+from django.core.files.storage import default_storage
 from django.db import DatabaseError
 
 from rest_framework import status
@@ -22,6 +23,12 @@ from accounts.services import (
     authenticate_user,
     change_user_password,
     get_user_me_details,
+)
+from accounts.events import (
+    get_user_notifications,
+    get_unread_notification_count,
+    mark_user_notification_read,
+    mark_all_user_notifications_read,
 )
 from accounts.tokens import create_jwt_tokens
 
@@ -243,6 +250,18 @@ class MeView(APIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
+        # Convert the stored relative media key to an absolute URL for the app shell.
+        user_data = result.get("user") or {}
+        avatar_path = user_data.get("avatar_url")
+        if avatar_path and not str(avatar_path).startswith(("http://", "https://")):
+            try:
+                user_data["avatar_url"] = request.build_absolute_uri(
+                    default_storage.url(avatar_path)
+                )
+            except Exception:
+                logger.exception("Could not build the /me avatar URL.")
+                user_data["avatar_url"] = None
+
         return Response(
             {
                 "success": True,
@@ -338,6 +357,149 @@ class ChangePasswordView(APIView):
                 "message": "رمز عبور با موفقیت تغییر کرد.",
                 "code": "password_changed",
                 "must_change_password": False,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+class NotificationListView(APIView):
+    """List the authenticated user's notifications and activity history."""
+
+    permission_classes = [PasswordChangeRequiredPermission]
+
+    def get(self, request):
+        try:
+            page = int(request.query_params.get("page", 1))
+            page_size = int(request.query_params.get("pageSize", 20))
+        except (TypeError, ValueError):
+            return Response(
+                {
+                    "success": False,
+                    "message": "شماره صفحه یا اندازه صفحه معتبر نیست.",
+                    "code": "invalid_pagination",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        unread_value = request.query_params.get("unreadOnly", "false")
+        if str(unread_value).lower() not in {"true", "false", "1", "0"}:
+            return Response(
+                {
+                    "success": False,
+                    "message": "پارامتر unreadOnly باید true یا false باشد.",
+                    "code": "invalid_unread_filter",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            result = get_user_notifications(
+                user_id=request.user.id,
+                page=page,
+                page_size=page_size,
+                unread_only=str(unread_value).lower() in {"true", "1"},
+            )
+        except DatabaseError:
+            logger.exception("Database error while retrieving notifications.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت اعلان‌ها.",
+                    "code": "notifications_retrieval_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "اعلان‌ها و سوابق فعالیت با موفقیت دریافت شدند.",
+                "code": "notifications_retrieved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class NotificationUnreadCountView(APIView):
+    permission_classes = [PasswordChangeRequiredPermission]
+
+    def get(self, request):
+        try:
+            count = get_unread_notification_count(user_id=request.user.id)
+        except DatabaseError:
+            logger.exception("Database error while retrieving unread notification count.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت تعداد اعلان‌های خوانده‌نشده.",
+                    "code": "notification_count_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "code": "notification_unread_count_retrieved",
+                "unreadCount": count,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class NotificationReadView(APIView):
+    permission_classes = [PasswordChangeRequiredPermission]
+
+    def patch(self, request, notification_id):
+        try:
+            result = mark_user_notification_read(
+                user_id=request.user.id,
+                notification_id=notification_id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while marking notification read.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در به‌روزرسانی اعلان.",
+                    "code": "notification_read_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "اعلان به‌عنوان خوانده‌شده ثبت شد.",
+                "code": "notification_marked_read",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class NotificationReadAllView(APIView):
+    permission_classes = [PasswordChangeRequiredPermission]
+
+    def post(self, request):
+        try:
+            updated_count = mark_all_user_notifications_read(
+                user_id=request.user.id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while marking all notifications read.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در به‌روزرسانی اعلان‌ها.",
+                    "code": "notifications_read_all_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "همه اعلان‌ها خوانده‌شده شدند.",
+                "code": "notifications_marked_read",
+                "updatedCount": updated_count,
             },
             status=status.HTTP_200_OK,
         )

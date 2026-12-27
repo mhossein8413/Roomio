@@ -2,6 +2,7 @@ import json
 
 from django.db import connection, transaction
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from accounts.events import create_user_event, notify_organization_admins
 
 
 def _row_to_dict(cursor, row):
@@ -455,6 +456,43 @@ def create_bed_reservation(*, user_id, data):
                 "building": bed["building"],
             })
 
+            create_user_event(
+                cursor=cursor,
+                recipient_user_id=user_id,
+                actor_user_id=user_id,
+                organization_id=student_organization_id,
+                kind="ACTIVITY",
+                event_type="RESERVATION_REQUESTED",
+                title="درخواست رزرو ثبت شد",
+                body=f"درخواست رزرو شما برای اتاق {bed['room_number']} ثبت و برای بررسی ارسال شد.",
+                entity_type="RESERVATION",
+                entity_id=reservation["id"],
+                payload={
+                    "reservationId": int(reservation["id"]),
+                    "roomId": int(bed["room_id"]),
+                    "roomNumber": str(bed["room_number"]),
+                    "bedId": int(bed["id"]),
+                    "bedNumber": str(bed["bed_number"]),
+                    "status": "pending",
+                },
+            )
+            notify_organization_admins(
+                cursor=cursor,
+                organization_id=student_organization_id,
+                actor_user_id=user_id,
+                event_type="RESERVATION_REVIEW_REQUIRED",
+                title="درخواست رزرو جدید",
+                body=f"برای اتاق {bed['room_number']} یک درخواست رزرو جدید ثبت شده است.",
+                entity_type="RESERVATION",
+                entity_id=reservation["id"],
+                payload={
+                    "reservationId": int(reservation["id"]),
+                    "roomId": int(bed["room_id"]),
+                    "roomNumber": str(bed["room_number"]),
+                    "status": "pending",
+                },
+            )
+
             return _reservation_payload(cursor, reservation["id"], student_organization_id)
 
 
@@ -814,6 +852,62 @@ def review_bed_reservation(
                 student_columns = [column[0] for column in cursor.description]
                 student = dict(zip(student_columns, student_row)) if student_row else {}
 
+                new_status_lower = new_status.lower()
+                if student.get("student_user_id"):
+                    create_user_event(
+                        cursor=cursor,
+                        recipient_user_id=student["student_user_id"],
+                        actor_user_id=actor_user_id,
+                        organization_id=organization_id,
+                        kind="NOTIFICATION",
+                        event_type=(
+                            "RESERVATION_APPROVED"
+                            if new_status == "APPROVED"
+                            else "RESERVATION_REJECTED"
+                        ),
+                        title=(
+                            "درخواست رزرو تأیید شد"
+                            if new_status == "APPROVED"
+                            else "درخواست رزرو رد شد"
+                        ),
+                        body=(
+                            f"درخواست رزرو اتاق {bed['room_number']} تأیید شد."
+                            if new_status == "APPROVED"
+                            else f"درخواست رزرو اتاق {bed['room_number']} رد شد."
+                        ),
+                        entity_type="RESERVATION",
+                        entity_id=reservation_id,
+                        payload={
+                            "reservationId": int(reservation_id),
+                            "roomId": int(bed["room_id"]),
+                            "roomNumber": str(bed["room_number"]),
+                            "status": new_status_lower,
+                            "decisionNote": note,
+                        },
+                    )
+                create_user_event(
+                    cursor=cursor,
+                    recipient_user_id=actor_user_id,
+                    actor_user_id=actor_user_id,
+                    organization_id=organization_id,
+                    kind="ACTIVITY",
+                    event_type="RESERVATION_REVIEWED",
+                    title=(
+                        "درخواست رزرو تأیید شد"
+                        if new_status == "APPROVED"
+                        else "درخواست رزرو رد شد"
+                    ),
+                    body=f"درخواست رزرو اتاق {bed['room_number']} بررسی شد.",
+                    entity_type="RESERVATION",
+                    entity_id=reservation_id,
+                    payload={
+                        "reservationId": int(reservation_id),
+                        "roomId": int(bed["room_id"]),
+                        "roomNumber": str(bed["room_number"]),
+                        "status": new_status_lower,
+                    },
+                )
+
                 reviewed.update({
                     "bed_number": bed["bed_number"],
                     "room_id": bed["room_id"],
@@ -973,7 +1067,8 @@ def cancel_bed_reservation(*, user_id, reservation_id):
                     r.id AS room_id,
                     r.room_number,
                     r.floor_number,
-                    b.name AS building
+                    b.name AS building,
+                    b.organization_id
                 FROM public.beds bd
                 JOIN public.rooms r ON r.id = bd.room_id
                 JOIN public.blocks b ON b.id = r.block_id
@@ -1036,6 +1131,31 @@ def cancel_bed_reservation(*, user_id, reservation_id):
                 "floor_number": bed["floor_number"],
                 "building": bed["building"],
             })
+            organization_id = bed["organization_id"]
+            create_user_event(
+                cursor=cursor,
+                recipient_user_id=user_id,
+                actor_user_id=user_id,
+                organization_id=organization_id,
+                kind="ACTIVITY",
+                event_type="RESERVATION_CANCELLED_BY_STUDENT",
+                title="درخواست رزرو لغو شد",
+                body=f"درخواست رزرو اتاق {bed['room_number']} توسط شما لغو شد.",
+                entity_type="RESERVATION",
+                entity_id=reservation_id,
+                payload={"reservationId": int(reservation_id), "roomNumber": str(bed["room_number"]), "status": "cancelled"},
+            )
+            notify_organization_admins(
+                cursor=cursor,
+                organization_id=organization_id,
+                actor_user_id=user_id,
+                event_type="RESERVATION_CANCELLED_BY_STUDENT",
+                title="درخواست رزرو لغو شد",
+                body=f"درخواست رزرو اتاق {bed['room_number']} توسط دانشجو لغو شد.",
+                entity_type="RESERVATION",
+                entity_id=reservation_id,
+                payload={"reservationId": int(reservation_id), "roomNumber": str(bed["room_number"]), "status": "cancelled"},
+            )
             return _reservation_payload(cursor, reservation_id)
 
 
@@ -1209,5 +1329,45 @@ def cancel_organization_bed_reservation(
                 [actor_user_id, note, reservation_id],
             )
             cancelled = _row_to_dict(cursor, cursor.fetchone())
+
+            cursor.execute(
+                "SELECT user_id FROM public.student_profiles WHERE id = %s",
+                [student_profile_id],
+            )
+            student_user_row = cursor.fetchone()
+            student_user_id = student_user_row[0] if student_user_row else None
+            if student_user_id:
+                create_user_event(
+                    cursor=cursor,
+                    recipient_user_id=student_user_id,
+                    actor_user_id=actor_user_id,
+                    organization_id=organization_id,
+                    kind="NOTIFICATION",
+                    event_type="RESERVATION_CANCELLED_BY_ADMIN",
+                    title="رزرو شما توسط مدیر لغو شد",
+                    body=f"رزرو اتاق {bed['room_number']} توسط مدیر مجموعه لغو شد.",
+                    entity_type="RESERVATION",
+                    entity_id=reservation_id,
+                    payload={
+                        "reservationId": int(reservation_id),
+                        "roomId": int(bed["room_id"]),
+                        "roomNumber": str(bed["room_number"]),
+                        "status": "cancelled",
+                        "cancellationReason": note,
+                    },
+                )
+            create_user_event(
+                cursor=cursor,
+                recipient_user_id=actor_user_id,
+                actor_user_id=actor_user_id,
+                organization_id=organization_id,
+                kind="ACTIVITY",
+                event_type="RESERVATION_CANCELLED_BY_ADMIN",
+                title="رزرو لغو شد",
+                body=f"رزرو اتاق {bed['room_number']} توسط شما لغو شد.",
+                entity_type="RESERVATION",
+                entity_id=reservation_id,
+                payload={"reservationId": int(reservation_id), "roomNumber": str(bed["room_number"]), "status": "cancelled"},
+            )
 
             return _reservation_payload(cursor, reservation_id, organization_id)

@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 
 from tenants.permissions import IsOrganizationAdmin
 from students.permissions import IsStudent
+from students.dashboard import get_student_dashboard
 
 from .serializers import (
     StudentCreateSerializer,
@@ -41,6 +42,46 @@ from students.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class StudentDashboardView(APIView):
+    """Return the authenticated student's dashboard summary."""
+
+    permission_classes = [IsStudent]
+
+    def get(self, request):
+        try:
+            result = get_student_dashboard(user_id=request.user.id)
+        except DatabaseError:
+            logger.exception("Database error while retrieving student dashboard.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت داشبورد دانشجو.",
+                    "code": "student_dashboard_retrieval_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        avatar_path = (result.get("user") or {}).get("avatarUrl")
+        if avatar_path and not str(avatar_path).startswith(("http://", "https://")):
+            try:
+                result["user"]["avatarUrl"] = request.build_absolute_uri(
+                    default_storage.url(avatar_path)
+                )
+            except Exception:
+                logger.exception("Could not build student dashboard avatar URL.")
+                result["user"]["avatarUrl"] = None
+
+        return Response(
+            {
+                "success": True,
+                "message": "داشبورد دانشجو با موفقیت دریافت شد.",
+                "code": "student_dashboard_retrieved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class StudentCreateView(APIView):

@@ -2,6 +2,7 @@ from math import ceil
 
 from django.db import connection, transaction
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from accounts.events import create_user_event
 
 
 MAX_MESSAGE_LENGTH = 4000
@@ -416,6 +417,62 @@ def send_student_chat_message(*, user_id, content):
             profile = cursor.fetchone()
             if profile is not None:
                 message["sender_profile_image"] = profile[0]
+
+            organization_id = conversation.get("room", {}).get("organization", {}).get("id")
+            sender_name = f"{message['sender_first_name']} {message['sender_last_name']}".strip()
+            create_user_event(
+                cursor=cursor,
+                recipient_user_id=user_id,
+                actor_user_id=user_id,
+                organization_id=organization_id,
+                kind="ACTIVITY",
+                event_type="CHAT_MESSAGE_SENT",
+                title="پیام در گفتگوی اتاق ارسال شد",
+                body="پیام شما با موفقیت در گفتگوی اتاق ارسال شد.",
+                entity_type="CHAT_MESSAGE",
+                entity_id=message["id"],
+                payload={
+                    "conversationId": int(conversation_id),
+                    "messageId": int(message["id"]),
+                },
+            )
+
+            cursor.execute(
+                """
+                SELECT sp.user_id
+                FROM public.room_conversation_participants cp
+                JOIN public.student_profiles sp
+                  ON sp.id = cp.student_profile_id
+                JOIN public.users u ON u.id = sp.user_id
+                WHERE cp.conversation_id = %s
+                  AND cp.left_at IS NULL
+                  AND sp.user_id <> %s
+                  AND u.is_active = TRUE
+                ORDER BY sp.user_id
+                """,
+                [conversation_id, user_id],
+            )
+            recipient_user_ids = [row[0] for row in cursor.fetchall()]
+            preview = content.replace("\n", " ").strip()
+            if len(preview) > 120:
+                preview = preview[:117] + "..."
+            for recipient_user_id in recipient_user_ids:
+                create_user_event(
+                    cursor=cursor,
+                    recipient_user_id=recipient_user_id,
+                    actor_user_id=user_id,
+                    organization_id=organization_id,
+                    kind="NOTIFICATION",
+                    event_type="CHAT_MESSAGE_RECEIVED",
+                    title="پیام جدید در گفتگوی اتاق",
+                    body=f"{sender_name}: {preview}",
+                    entity_type="CHAT_MESSAGE",
+                    entity_id=message["id"],
+                    payload={
+                        "conversationId": int(conversation_id),
+                        "messageId": int(message["id"]),
+                    },
+                )
 
     return {
         "conversation_id": conversation_id,

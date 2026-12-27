@@ -1,6 +1,7 @@
 from django.urls import path
 from .views import (
     BlockCreateView,
+    OrganizationBlockOptionsView,
     OrganizationBlockDetailView,
     OrganizationBlockGenderSetView,
     RoomCreateView,
@@ -16,6 +17,11 @@ urlpatterns = [
         "organizations/<int:organization_id>/blocks/",
         BlockCreateView.as_view(),
         name="block-create",
+    ),
+    path(
+        "organizations/<int:organization_id>/blocks/options/",
+        OrganizationBlockOptionsView.as_view(),
+        name="organization-block-options",
     ),
     path(
         "organizations/<int:organization_id>/blocks/<int:block_id>/",

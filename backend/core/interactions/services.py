@@ -1,11 +1,104 @@
 from django.db import IntegrityError, connection, transaction
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from django.utils.timezone import localdate
+from accounts.events import create_user_event, notify_organization_admins
 
 
 def _row_to_dict(cursor, row):
     columns = [column[0] for column in cursor.description]
     return dict(zip(columns, row))
+
+
+def _emit_relocation_decision_events(
+    cursor,
+    *,
+    relocation_request_id,
+    organization_id,
+    actor_user_id,
+    approved,
+    note=None,
+):
+    """Notify relocation participants and write the manager's activity entry."""
+    cursor.execute(
+        """
+        SELECT
+            source_profile.user_id AS requester_user_id,
+            target_profile.user_id AS target_user_id,
+            destination_room.room_number,
+            destination_block.name AS building_name
+        FROM public.relocation_requests rr
+        JOIN public.bed_reservations source_reservation
+          ON source_reservation.id = rr.current_reservation_id
+        JOIN public.student_profiles source_profile
+          ON source_profile.id = source_reservation.student_profile_id
+        JOIN public.beds destination_bed
+          ON destination_bed.id = rr.requested_bed_id
+        JOIN public.rooms destination_room
+          ON destination_room.id = destination_bed.room_id
+        JOIN public.blocks destination_block
+          ON destination_block.id = destination_room.block_id
+        LEFT JOIN public.bed_reservations target_reservation
+          ON target_reservation.id = rr.target_reservation_id
+        LEFT JOIN public.student_profiles target_profile
+          ON target_profile.id = target_reservation.student_profile_id
+        WHERE rr.id = %s
+          AND destination_block.organization_id = %s
+        """,
+        [relocation_request_id, organization_id],
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return
+
+    requester_user_id, target_user_id, room_number, building_name = row
+    event_type = "RELOCATION_APPROVED" if approved else "RELOCATION_REJECTED"
+    title = "درخواست جابه‌جایی تأیید شد" if approved else "درخواست جابه‌جایی رد شد"
+    body = (
+        f"درخواست جابه‌جایی شما به اتاق {room_number} در ساختمان {building_name} تأیید شد."
+        if approved
+        else f"درخواست جابه‌جایی شما به اتاق {room_number} رد شد."
+    )
+    payload = {
+        "relocationRequestId": int(relocation_request_id),
+        "roomNumber": str(room_number),
+        "buildingName": building_name,
+        "status": "approved" if approved else "rejected",
+        "decisionNote": note,
+    }
+
+    participant_ids = []
+    for participant_id in (requester_user_id, target_user_id):
+        if participant_id and participant_id not in participant_ids:
+            participant_ids.append(participant_id)
+
+    for participant_id in participant_ids:
+        create_user_event(
+            cursor=cursor,
+            recipient_user_id=participant_id,
+            actor_user_id=actor_user_id,
+            organization_id=organization_id,
+            kind="NOTIFICATION",
+            event_type=event_type,
+            title=title,
+            body=body,
+            entity_type="RELOCATION",
+            entity_id=relocation_request_id,
+            payload=payload,
+        )
+
+    create_user_event(
+        cursor=cursor,
+        recipient_user_id=actor_user_id,
+        actor_user_id=actor_user_id,
+        organization_id=organization_id,
+        kind="ACTIVITY",
+        event_type="RELOCATION_REVIEWED",
+        title=title,
+        body=f"درخواست جابه‌جایی اتاق {room_number} بررسی شد.",
+        entity_type="RELOCATION",
+        entity_id=relocation_request_id,
+        payload=payload,
+    )
 
 
 def _date_range_overlaps(cursor, *, bed_id, start_date, end_date, exclude_reservation_id):
@@ -648,6 +741,58 @@ def create_relocation_request(*, user_id, data):
                 )
                 relocation_request_id = cursor.fetchone()[0]
 
+                # The initiating student receives an activity item in their history.
+                create_user_event(
+                    cursor=cursor,
+                    recipient_user_id=user_id,
+                    actor_user_id=user_id,
+                    organization_id=organization_id,
+                    kind="ACTIVITY",
+                    event_type="RELOCATION_REQUESTED",
+                    title="درخواست جابه‌جایی ثبت شد",
+                    body="درخواست جابه‌جایی شما با موفقیت ثبت شد.",
+                    entity_type="RELOCATION",
+                    entity_id=relocation_request_id,
+                    payload={
+                        "relocationRequestId": int(relocation_request_id),
+                        "status": request_status.lower(),
+                        "requestedBedId": int(requested_bed_id),
+                    },
+                )
+
+                if request_status == "WAITING_STUDENT" and target_profile_id is not None:
+                    cursor.execute(
+                        "SELECT user_id FROM public.student_profiles WHERE id = %s",
+                        [target_profile_id],
+                    )
+                    target_user_row = cursor.fetchone()
+                    if target_user_row:
+                        create_user_event(
+                            cursor=cursor,
+                            recipient_user_id=target_user_row[0],
+                            actor_user_id=user_id,
+                            organization_id=organization_id,
+                            kind="NOTIFICATION",
+                            event_type="RELOCATION_RESPONSE_REQUIRED",
+                            title="درخواست جابه‌جایی برای پاسخ شما",
+                            body="یک دانشجو درخواست جابه‌جایی به تخت فعلی شما ثبت کرده است.",
+                            entity_type="RELOCATION",
+                            entity_id=relocation_request_id,
+                            payload={"relocationRequestId": int(relocation_request_id)},
+                        )
+                else:
+                    notify_organization_admins(
+                        cursor=cursor,
+                        organization_id=organization_id,
+                        actor_user_id=user_id,
+                        event_type="RELOCATION_REVIEW_REQUIRED",
+                        title="درخواست جابه‌جایی جدید",
+                        body="یک درخواست جابه‌جایی جدید برای بررسی مدیر ثبت شده است.",
+                        entity_type="RELOCATION",
+                        entity_id=relocation_request_id,
+                        payload={"relocationRequestId": int(relocation_request_id)},
+                    )
+
                 return _get_relocation_request_summary(
                     cursor,
                     relocation_request_id,
@@ -957,6 +1102,80 @@ def respond_to_relocation_request(*, user_id, relocation_request_id, response, n
                 [new_status, new_response, normalized_note, relocation_request_id],
             )
 
+            cursor.execute(
+                """
+                SELECT
+                    source_profile.user_id,
+                    current_block.organization_id,
+                    destination_room.room_number,
+                    destination_block.name
+                FROM public.relocation_requests rr
+                JOIN public.bed_reservations source_reservation
+                  ON source_reservation.id = rr.current_reservation_id
+                JOIN public.student_profiles source_profile
+                  ON source_profile.id = source_reservation.student_profile_id
+                JOIN public.beds destination_bed
+                  ON destination_bed.id = rr.requested_bed_id
+                JOIN public.rooms destination_room
+                  ON destination_room.id = destination_bed.room_id
+                JOIN public.blocks destination_block
+                  ON destination_block.id = destination_room.block_id
+                JOIN public.beds current_bed
+                  ON current_bed.id = source_reservation.bed_id
+                JOIN public.rooms current_room
+                  ON current_room.id = current_bed.room_id
+                JOIN public.blocks current_block
+                  ON current_block.id = current_room.block_id
+                WHERE rr.id = %s
+                """,
+                [relocation_request_id],
+            )
+            event_context = cursor.fetchone()
+            if event_context:
+                requester_user_id, organization_id, room_number, building_name = event_context
+                accepted = response == "ACCEPT"
+                create_user_event(
+                    cursor=cursor,
+                    recipient_user_id=user_id,
+                    actor_user_id=user_id,
+                    organization_id=organization_id,
+                    kind="ACTIVITY",
+                    event_type="RELOCATION_RESPONSE_SUBMITTED",
+                    title="پاسخ درخواست جابه‌جایی ثبت شد",
+                    body="پاسخ شما به درخواست جابه‌جایی ثبت شد.",
+                    entity_type="RELOCATION",
+                    entity_id=relocation_request_id,
+                    payload={"relocationRequestId": int(relocation_request_id), "accepted": accepted},
+                )
+                create_user_event(
+                    cursor=cursor,
+                    recipient_user_id=requester_user_id,
+                    actor_user_id=user_id,
+                    organization_id=organization_id,
+                    kind="NOTIFICATION",
+                    event_type=("RELOCATION_TARGET_ACCEPTED" if accepted else "RELOCATION_TARGET_REJECTED"),
+                    title=("دانشجوی مقصد با جابه‌جایی موافقت کرد" if accepted else "دانشجوی مقصد با جابه‌جایی موافقت نکرد"),
+                    body=(
+                        f"درخواست جابه‌جایی به اتاق {room_number} پذیرفته شد و برای بررسی مدیر ارسال شد."
+                        if accepted else f"درخواست جابه‌جایی به اتاق {room_number} توسط دانشجوی ساکن رد شد."
+                    ),
+                    entity_type="RELOCATION",
+                    entity_id=relocation_request_id,
+                    payload={"relocationRequestId": int(relocation_request_id), "status": new_status.lower()},
+                )
+                if accepted:
+                    notify_organization_admins(
+                        cursor=cursor,
+                        organization_id=organization_id,
+                        actor_user_id=user_id,
+                        event_type="RELOCATION_REVIEW_REQUIRED",
+                        title="درخواست جابه‌جایی آماده بررسی مدیر است",
+                        body=f"دانشجوی مقصد با جابه‌جایی به اتاق {room_number} موافقت کرده است.",
+                        entity_type="RELOCATION",
+                        entity_id=relocation_request_id,
+                        payload={"relocationRequestId": int(relocation_request_id)},
+                    )
+
             return _get_relocation_request_summary(cursor, relocation_request_id)
 
 
@@ -1128,6 +1347,51 @@ def cancel_student_relocation_request(*, user_id, relocation_request_id):
             )
             if cursor.fetchone() is None:
                 raise NotFound("درخواست جابه‌جایی پیدا نشد.")
+
+            cursor.execute(
+                """
+                SELECT
+                    current_block.organization_id,
+                    destination_room.room_number
+                FROM public.relocation_requests rr
+                JOIN public.bed_reservations source_reservation
+                  ON source_reservation.id = rr.current_reservation_id
+                JOIN public.beds source_bed ON source_bed.id = source_reservation.bed_id
+                JOIN public.rooms source_room ON source_room.id = source_bed.room_id
+                JOIN public.blocks current_block ON current_block.id = source_room.block_id
+                JOIN public.beds destination_bed ON destination_bed.id = rr.requested_bed_id
+                JOIN public.rooms destination_room ON destination_room.id = destination_bed.room_id
+                WHERE rr.id = %s
+                """,
+                [relocation_request_id],
+            )
+            context = cursor.fetchone()
+            if context:
+                organization_id, room_number = context
+                create_user_event(
+                    cursor=cursor,
+                    recipient_user_id=user_id,
+                    actor_user_id=user_id,
+                    organization_id=organization_id,
+                    kind="ACTIVITY",
+                    event_type="RELOCATION_CANCELLED_BY_STUDENT",
+                    title="درخواست جابه‌جایی لغو شد",
+                    body=f"درخواست جابه‌جایی به اتاق {room_number} توسط شما لغو شد.",
+                    entity_type="RELOCATION",
+                    entity_id=relocation_request_id,
+                    payload={"relocationRequestId": int(relocation_request_id), "status": "cancelled"},
+                )
+                notify_organization_admins(
+                    cursor=cursor,
+                    organization_id=organization_id,
+                    actor_user_id=user_id,
+                    event_type="RELOCATION_CANCELLED_BY_STUDENT",
+                    title="درخواست جابه‌جایی لغو شد",
+                    body=f"درخواست جابه‌جایی به اتاق {room_number} توسط دانشجو لغو شد.",
+                    entity_type="RELOCATION",
+                    entity_id=relocation_request_id,
+                    payload={"relocationRequestId": int(relocation_request_id), "status": "cancelled"},
+                )
 
             return _get_relocation_request_summary(cursor, relocation_request_id)
 
@@ -1375,6 +1639,14 @@ def review_relocation_request(
                         """,
                         [actor_user_id, note, relocation_request_id],
                     )
+                    _emit_relocation_decision_events(
+                        cursor,
+                        relocation_request_id=relocation_request_id,
+                        organization_id=organization_id,
+                        actor_user_id=actor_user_id,
+                        approved=False,
+                        note=note,
+                    )
                     return _get_relocation_request_summary(cursor, relocation_request_id)
                 if current_source_id != source_reservation_id or current_target_id != target_reservation_id:
                     raise ValidationError("رزروهای درخواست تغییر کرده‌اند؛ دوباره تلاش کنید.")
@@ -1560,6 +1832,15 @@ def review_relocation_request(
                     WHERE id = %s
                     """,
                     [actor_user_id, note, resulting_reservation_id, resulting_target_reservation_id, relocation_request_id],
+                )
+
+                _emit_relocation_decision_events(
+                    cursor,
+                    relocation_request_id=relocation_request_id,
+                    organization_id=organization_id,
+                    actor_user_id=actor_user_id,
+                    approved=True,
+                    note=note,
                 )
 
                 return _get_relocation_request_summary(cursor, relocation_request_id)

@@ -8,6 +8,7 @@ from students.permissions import IsStudent
 from dormitories.services import (
     create_block,
     get_organization_blocks,
+    get_organization_block_options,
     get_organization_block_detail,
     update_organization_block,
     delete_organization_block,
@@ -108,6 +109,37 @@ class BlockCreateView(APIView):
                 "code": "blocks_retrieved",
                 "count": result["count"],
                 "blocks": result["blocks"],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationBlockOptionsView(APIView):
+    """Return only block IDs, names and floor counts for one organization."""
+
+    permission_classes = [IsStudent] 
+
+    def get(self, request, organization_id):
+        try:
+            result = get_organization_block_options(
+                organization_id=organization_id,
+            )
+        except DatabaseError:
+            logger.exception("Database error while retrieving block options.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت فهرست ساختمان‌ها.",
+                    "code": "block_options_retrieval_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        return Response(
+            {
+                "success": True,
+                "message": "فهرست ساختمان‌ها با موفقیت دریافت شد.",
+                "code": "organization_block_options_retrieved",
+                **result,
             },
             status=status.HTTP_200_OK,
         )
