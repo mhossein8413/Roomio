@@ -251,16 +251,37 @@ class MeView(APIView):
             )
 
         # Convert the stored relative media key to an absolute URL for the app shell.
+        # Convert nested student profile image to an absolute URL.
+        context_data = result.get("context") or {}
+        student_data = context_data.get("student") or {}
+        student_profile = student_data.get("student_profile") or {}
+
+        profile_image_path = student_profile.get("profile_image")
+
+        if profile_image_path and not str(profile_image_path).startswith(
+            ("http://", "https://")
+        ):
+            try:
+                student_profile["profile_image"] = request.build_absolute_uri(
+                    default_storage.url(profile_image_path)
+                )
+            except Exception:
+                logger.exception(
+                    "Could not build student profile image URL in /me."
+                )
+                student_profile["profile_image"] = None
+
+
         user_data = result.get("user") or {}
         avatar_path = user_data.get("avatar_url")
-        if avatar_path and not str(avatar_path).startswith(("http://", "https://")):
-            try:
+
+        if avatar_path:
+            avatar_path = str(avatar_path)
+
+            if not avatar_path.startswith(("http://", "https://")):
                 user_data["avatar_url"] = request.build_absolute_uri(
                     default_storage.url(avatar_path)
                 )
-            except Exception:
-                logger.exception("Could not build the /me avatar URL.")
-                user_data["avatar_url"] = None
 
         return Response(
             {
