@@ -118,6 +118,118 @@ def _save_ai_matching_results(
         )
 
 
+def _decode_json_array(value):
+    """Normalize a JSONB/serialized JSON array returned by PostgreSQL."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+    return value if isinstance(value, list) else []
+
+
+def get_saved_ai_recommendations(*, user_id):
+    """Load the latest saved AI results for the student's current organization.
+
+    This function never calls the AI provider. Results are scoped to the
+    currently active, verified student profile/organization so a cache from an
+    old organization or replaced profile cannot leak into the current session.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT
+                sp.id AS student_profile_id,
+                sr.organization_id
+            FROM public.student_profiles sp
+            JOIN public.users u
+              ON u.id = sp.user_id
+            JOIN LATERAL (
+                SELECT registry.organization_id
+                FROM public.student_registry registry
+                JOIN public.organizations org
+                  ON org.id = registry.organization_id
+                 AND org.is_active = TRUE
+                WHERE registry.user_id = u.id
+                  AND registry.verification_status = 'VERIFIED'
+                  AND registry.claimed_at IS NOT NULL
+                ORDER BY registry.claimed_at DESC NULLS LAST,
+                         registry.id DESC
+                LIMIT 1
+            ) sr ON TRUE
+            WHERE sp.user_id = %s
+              AND u.role = 'STUDENT'
+              AND u.is_active = TRUE
+            LIMIT 1
+            """,
+            [user_id],
+        )
+        scope_row = cursor.fetchone()
+
+    if scope_row is None:
+        raise PermissionDenied(
+            "حساب دانشجویی فعال و تأییدشده‌ای در یک مجموعه فعال پیدا نشد."
+        )
+
+    student_profile_id, organization_id = int(scope_row[0]), int(scope_row[1])
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT
+                room_results,
+                student_results,
+                provider,
+                model,
+                generated_at
+            FROM public.student_ai_matching_results
+            WHERE student_user_id = %s
+              AND student_profile_id = %s
+              AND organization_id = %s
+            LIMIT 1
+            """,
+            [user_id, student_profile_id, organization_id],
+        )
+        saved_row = cursor.fetchone()
+
+    if saved_row is None:
+        raise NotFound(
+            "هنوز پیشنهاد هوشمندی برای شما ذخیره نشده است. ابتدا درخواست POST را اجرا کنید."
+        )
+
+    all_room_results = _decode_json_array(saved_row[0])
+    student_results = _decode_json_array(saved_row[1])
+    provider = saved_row[2] or "groq"
+    model = saved_row[3] or getattr(settings, "GROQ_MODEL", "openai/gpt-oss-120b")
+    generated_at = saved_row[4]
+    generated_at_value = (
+        generated_at.isoformat()
+        if hasattr(generated_at, "isoformat")
+        else str(generated_at) if generated_at is not None else None
+    )
+
+    # The POST response exposes only the five highest-ranked rooms, while the
+    # database retains all analyzed rooms for other backend consumers.
+    top_rooms = all_room_results[:5]
+
+    return {
+        "organizationId": organization_id,
+        "rooms": top_rooms,
+        "students": student_results,
+        "meta": {
+            "roomsAnalyzed": len(all_room_results),
+            "roomsReturned": len(top_rooms),
+            "studentsAnalyzed": len(student_results),
+            "provider": provider,
+            "model": model,
+            "generatedAt": generated_at_value,
+            "cached": True,
+        },
+    }
+
+
 def _requester_profile_is_complete(requester):
     """Match Roomio profile-completion rules; guest_policy is optional."""
     required_values = (
@@ -330,7 +442,6 @@ def _get_room_occupants(*, room_ids, organization_id, exclude_student_profile_id
             """
             SELECT DISTINCT ON (r.id, sp.id)
                 r.id AS room_id,
-                sp.id AS student_profile_id,
                 sp.major,
                 sp.degree,
                 sp.entry_year,
@@ -814,7 +925,6 @@ def generate_ai_recommendations(*, user_id, introduction):
             )
             student_scores[student_key] = {
                 **score_data,
-                "student_profile_id": source["roommate"].get("student_profile_id"),
                 "match_number": source["match_number"],
                 "room_id": source["room_id"],
                 "room_number": room["room_number"],
@@ -853,9 +963,6 @@ def generate_ai_recommendations(*, user_id, introduction):
             "buildingName": item["block_name"],
             "compatibilityPercent": item["percent"],
             "reason": item["reason"],
-            # Internal join key persisted only in Supabase. It is never sent
-            # to Groq and is stripped from the public recommendation response.
-            "studentProfileId": item.get("student_profile_id"),
         })
     student_results.sort(key=lambda item: item["compatibilityPercent"], reverse=True)
     for rank, item in enumerate(student_results, start=1):
@@ -863,13 +970,6 @@ def generate_ai_recommendations(*, user_id, introduction):
 
     # Persist all analyzed rooms (not only the top five) so the reservation
     # room-list API can show the last generated score for every analyzed room.
-    # Student profile IDs stay in the private database cache solely to map an
-    # anonymous AI result back to the correct current occupant.
-    stored_student_results = student_results
-    public_student_results = [
-        {key: value for key, value in item.items() if key != "studentProfileId"}
-        for item in student_results
-    ]
     generated_at = timezone.now()
     model = getattr(settings, "GROQ_MODEL", "openai/gpt-oss-120b")
     _save_ai_matching_results(
@@ -877,7 +977,7 @@ def generate_ai_recommendations(*, user_id, introduction):
         student_profile_id=requester["student_profile_id"],
         organization_id=requester["organization_id"],
         room_results=room_results,
-        student_results=stored_student_results,
+        student_results=student_results,
         model=model,
         generated_at=generated_at,
     )
@@ -885,7 +985,7 @@ def generate_ai_recommendations(*, user_id, introduction):
     return {
         "organizationId": requester["organization_id"],
         "rooms": top_rooms,
-        "students": public_student_results,
+        "students": student_results,
         "meta": {
             "roomsAnalyzed": len(rooms),
             "roomsReturned": len(top_rooms),

@@ -9,6 +9,7 @@ from interactions.ai_matching import (
     _build_groq_batches,
     _redact_introduction,
     _save_ai_matching_results,
+    get_saved_ai_recommendations,
     _validate_batch_result,
     _requester_profile_is_complete,
     AIProviderError,
@@ -242,37 +243,6 @@ class AIRoomMatchingPersistenceShapeTests(unittest.TestCase):
         self.assertNotIn("reason", result)
         self.assertNotIn("studentId", result)
 
-
-    def test_individual_scores_are_indexed_by_private_profile_id(self):
-        index = _build_ai_room_matching_index(
-            room_results=[{"id": 8, "compatibilityPercent": 75}],
-            student_results=[
-                {
-                    "roomId": 8,
-                    "compatibilityPercent": 93,
-                    "studentProfileId": 501,
-                    "reason": "هماهنگی خواب",
-                },
-                {
-                    "roomId": 8,
-                    "compatibilityPercent": 42,
-                    "studentProfileId": 502,
-                    "reason": "تفاوت در برنامه روزانه",
-                },
-            ],
-        )
-        self.assertEqual(
-            index[8]["roommateMatchesByProfileId"][501],
-            {"compatibilityPercent": 93, "reason": "هماهنگی خواب"},
-        )
-        self.assertEqual(
-            index[8]["roommateMatchesByProfileId"][502]["compatibilityPercent"],
-            42,
-        )
-        public_payload = _serialize_ai_matching_for_room(8, index)
-        self.assertNotIn("studentProfileId", str(public_payload))
-        self.assertNotIn("roommateMatchesByProfileId", public_payload)
-
     def test_room_without_cached_analysis_returns_null(self):
         self.assertIsNone(_serialize_ai_matching_for_room(999, self.index))
         self.assertIsNone(_serialize_ai_matching_for_room(8, {}))
@@ -316,6 +286,71 @@ class AIResultPersistenceTests(unittest.TestCase):
         self.assertEqual(json.loads(params[3]), [{"id": 10, "compatibilityPercent": 92}])
         self.assertEqual(json.loads(params[4]), [{"roomId": 10, "compatibilityPercent": 88}])
 
+class AISavedRecommendationsTests(unittest.TestCase):
+    def _mock_cursor_context(self, cursor):
+        from unittest.mock import MagicMock
+        context = MagicMock()
+        context.__enter__.return_value = cursor
+        context.__exit__.return_value = False
+        return context
+
+    def test_returns_cached_results_without_calling_provider(self):
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock, patch
+
+        cursor = MagicMock()
+        cursor.fetchone.side_effect = [
+            (1, 4),
+            (
+                [
+                    {"id": 10, "compatibilityPercent": 92},
+                    {"id": 8, "compatibilityPercent": 85},
+                ],
+                [
+                    {"roomId": 10, "compatibilityPercent": 88, "matchLabel": "هم‌اتاقی 1"}
+                ],
+                "groq",
+                "openai/gpt-oss-120b",
+                datetime(2026, 12, 28, 19, 59, tzinfo=timezone.utc),
+            ),
+        ]
+        with patch(
+            "interactions.ai_matching.connection.cursor",
+            side_effect=[self._mock_cursor_context(cursor), self._mock_cursor_context(cursor)],
+        ):
+            result = get_saved_ai_recommendations(user_id=9)
+
+        self.assertEqual(result["organizationId"], 4)
+        self.assertEqual(len(result["rooms"]), 2)
+        self.assertEqual(result["students"][0]["compatibilityPercent"], 88)
+        self.assertEqual(result["meta"]["provider"], "groq")
+        self.assertTrue(result["meta"]["cached"])
+        self.assertEqual(result["meta"]["generatedAt"], "2026-12-28T19:59:00+00:00")
+
+    def test_raises_not_found_when_no_cached_result_exists(self):
+        from unittest.mock import MagicMock, patch
+        from rest_framework.exceptions import NotFound
+
+        cursor = MagicMock()
+        cursor.fetchone.side_effect = [(1, 4), None]
+        contexts = [self._mock_cursor_context(cursor), self._mock_cursor_context(cursor)]
+        with patch("interactions.ai_matching.connection.cursor", side_effect=contexts):
+            with self.assertRaises(NotFound):
+                get_saved_ai_recommendations(user_id=9)
+
+    def test_denies_users_without_active_verified_organization(self):
+        from unittest.mock import MagicMock, patch
+        from rest_framework.exceptions import PermissionDenied
+
+        cursor = MagicMock()
+        cursor.fetchone.return_value = None
+        with patch(
+            "interactions.ai_matching.connection.cursor",
+            return_value=self._mock_cursor_context(cursor),
+        ):
+            with self.assertRaises(PermissionDenied):
+                get_saved_ai_recommendations(user_id=999)
 
 if __name__ == "__main__":
     unittest.main()
+

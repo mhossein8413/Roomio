@@ -2,13 +2,18 @@ import logging
 
 from django.db import DatabaseError
 from rest_framework import status
+from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 
 from students.permissions import IsStudent
 from tenants.permissions import IsOrganizationAdmin
-from interactions.ai_matching import AIProviderError, generate_ai_recommendations
+from interactions.ai_matching import (
+    AIProviderError,
+    generate_ai_recommendations,
+    get_saved_ai_recommendations,
+)
 from interactions.services import (
     create_relocation_request,
     get_student_relocation_requests,
@@ -928,6 +933,55 @@ class StudentAIRecommendationsView(APIView):
 
     permission_classes = [IsStudent]
     throttle_classes = [AIRecommendationsThrottle]
+
+    def get_throttles(self):
+        # GET only reads the saved database result; only the expensive POST
+        # operation consumes the dedicated AI-generation rate limit.
+        if self.request.method == "POST":
+            return super().get_throttles()
+        return []
+
+    def get(self, request):
+        try:
+            result = get_saved_ai_recommendations(user_id=request.user.id)
+        except NotFound as exc:
+            return Response(
+                {
+                    "success": False,
+                    "message": str(exc.detail),
+                    "code": "ai_matching_recommendations_not_found",
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except PermissionDenied as exc:
+            return Response(
+                {
+                    "success": False,
+                    "message": str(exc.detail),
+                    "code": "student_account_not_verified",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        except DatabaseError:
+            logger.exception("Database error while retrieving saved AI recommendations.")
+            return Response(
+                {
+                    "success": False,
+                    "message": "خطا در دریافت پیشنهادهای ذخیره‌شده هوشمند.",
+                    "code": "ai_matching_saved_results_retrieval_failed",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(
+            {
+                "success": True,
+                "message": "آخرین پیشنهادهای هوشمند ذخیره‌شده با موفقیت دریافت شدند.",
+                "code": "ai_matching_recommendations_retrieved",
+                **result,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     def post(self, request):
         serializer = AIRecommendationsRequestSerializer(data=request.data)
