@@ -33,6 +33,7 @@ def _build_ai_room_matching_index(room_results, student_results):
         by_room[room_id] = {
             "roomCompatibilityPercent": percent,
             "roommateCompatibilityPercents": [],
+            "roommateMatchesByProfileId": {},
         }
 
     for item in student_results:
@@ -47,6 +48,18 @@ def _build_ai_room_matching_index(room_results, student_results):
             continue
         if room_id in by_room:
             by_room[room_id]["roommateCompatibilityPercents"].append(percent)
+            # This key exists only inside Django's in-memory cache index.
+            # It is never serialized into public room or AI response payloads.
+            profile_id = item.get("studentProfileId")
+            try:
+                profile_id = int(profile_id)
+            except (TypeError, ValueError):
+                profile_id = None
+            if profile_id is not None:
+                by_room[room_id]["roommateMatchesByProfileId"][profile_id] = {
+                    "compatibilityPercent": percent,
+                    "reason": item.get("reason"),
+                }
 
     return by_room
 
@@ -167,6 +180,7 @@ def create_block(*, organization_id, actor_user_id, data):
                 code = data["code"].strip()
                 floor_count = int(data["floors"])
                 description = data.get("description")
+                accommodation_rules = data.get("accommodationRules", [])
                 gender = str(data["gender"]).strip().upper()
 
                 if gender not in {"MALE", "FEMALE"}:
@@ -207,9 +221,9 @@ def create_block(*, organization_id, actor_user_id, data):
                     """
                     INSERT INTO public.blocks (
                         organization_id, name, code, floor_count,
-                        description, gender, created_by
+                        description, gender, accommodation_rules, created_by
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
                     RETURNING id
                     """,
                     [
@@ -219,6 +233,7 @@ def create_block(*, organization_id, actor_user_id, data):
                         floor_count,
                         description,
                         gender,
+                        json.dumps(accommodation_rules, ensure_ascii=False),
                         actor_user_id,
                     ],
                 )
@@ -306,7 +321,8 @@ def _organization_block_payload(cursor, *, organization_id, block_id):
                       WHERE br.bed_id = bd.id
                         AND br.status = 'PENDING'
                   )
-            ) AS pending_beds
+            ) AS pending_beds,
+            COALESCE(b.accommodation_rules, '[]'::jsonb) AS accommodation_rules
         FROM public.blocks b
         WHERE b.id = %s
           AND b.organization_id = %s
@@ -338,6 +354,7 @@ def _organization_block_payload(cursor, *, organization_id, block_id):
     "capacity": int(row[13] or 0),
     "occupied": int(row[14] or 0),
     "pending": int(row[15] or 0),
+    "accommodationRules": _normalize_amenities(row[16]) if len(row) > 16 else [],
     "createdBy": row[8],
     "createdAt": row[9],
     "updatedAt": row[10],
@@ -410,7 +427,7 @@ def update_organization_block(
     *, organization_id, block_id, actor_user_id, data
 ):
     """Update block metadata without allowing its gender to change."""
-    allowed_fields = {"name", "code", "floors", "description"}
+    allowed_fields = {"name", "code", "floors", "description", "accommodationRules"}
     updates = {key: value for key, value in data.items() if key in allowed_fields}
     if not updates:
         raise ValidationError("حداقل یک فیلد مجاز برای ویرایش بلوک ارسال کنید.")
@@ -505,17 +522,21 @@ def update_organization_block(
                 if "description" in updates:
                     db_updates["description"] = updates["description"]
 
-                if db_updates:
-                    set_clause = ", ".join(
-                        f"{column} = %s" for column in db_updates
+                set_parts = [f"{column} = %s" for column in db_updates]
+                update_values = list(db_updates.values())
+                if "accommodationRules" in updates:
+                    set_parts.append("accommodation_rules = %s::jsonb")
+                    update_values.append(
+                        json.dumps(updates["accommodationRules"], ensure_ascii=False)
                     )
+                if set_parts:
                     cursor.execute(
                         f"""
                         UPDATE public.blocks
-                        SET {set_clause}, updated_at = CURRENT_TIMESTAMP
+                        SET {', '.join(set_parts)}, updated_at = CURRENT_TIMESTAMP
                         WHERE id = %s AND organization_id = %s
                         """,
-                        [*db_updates.values(), block_id, organization_id],
+                        [*update_values, block_id, organization_id],
                     )
 
                 return _organization_block_payload(
@@ -930,6 +951,7 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                 capacity = int(data["capacity"])
                 facilities = data.get("facilities", [])
                 area_sqm = data.get("area_sqm")
+                location_label = data.get("location_label")
                 balcony = bool(data.get("balcony", False))
                 private_bath = bool(data.get("privateBath", False))
                 requested_status = data.get("status", "available")
@@ -956,12 +978,12 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     """
                     INSERT INTO public.rooms (
                         block_id, room_number, floor_number, description,
-                        area_sqm, facilities, is_under_maintenance,
+                        area_sqm, location_label, facilities, is_under_maintenance,
                         is_active, created_by
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, TRUE, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, TRUE, %s)
                     RETURNING id, block_id, room_number, floor_number,
-                              description, area_sqm, facilities,
+                              description, area_sqm, location_label, facilities,
                               is_under_maintenance, is_active, created_at,
                               updated_at
                     """,
@@ -971,6 +993,7 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                         data.get("floor_number"),
                         data.get("description"),
                         area_sqm,
+                        location_label,
                         json.dumps(facilities, ensure_ascii=False),
                         is_under_maintenance,
                         actor_user_id,
@@ -1022,7 +1045,7 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     for bed in sorted(bed_rows, key=lambda item: int(item[2]))
                 ]
 
-                stored_facilities = row[6]
+                stored_facilities = row[7]
                 if isinstance(stored_facilities, str):
                     stored_facilities = _normalize_amenities(stored_facilities)
 
@@ -1033,6 +1056,8 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     "buildingId": str(block_id),
                     "number": row[2],
                     "floor": row[3],
+                    "locationLabel": row[6],
+                    "side": row[6],
                     "area": float(row[5]) if row[5] is not None else None,
                     "capacity": len(beds),
                     "occupied": 0,
@@ -1043,8 +1068,8 @@ def create_room(*, organization_id, block_id, actor_user_id, data):
                     "status": room_status,
                     "description": row[4],
                     "beds": beds,
-                    "createdAt": row[9],
-                    "isActive": bool(row[8]),
+                    "createdAt": row[10],
+                    "isActive": bool(row[9]),
                 }
     except IntegrityError as exc:
         cause = getattr(exc, "__cause__", None)
@@ -1329,7 +1354,11 @@ room_base AS (
         r.floor_number,
         r.description,
         r.area_sqm,
+        r.location_label,
         COALESCE(r.facilities, '[]'::jsonb) AS facilities,
+        COALESCE(b.accommodation_rules, '[]'::jsonb) AS accommodation_rules,
+        o.name AS organization_name,
+        o.address AS organization_address,
         r.is_under_maintenance,
         COALESCE(bc.capacity, 0)::INTEGER AS capacity,
         COALESCE(bc.occupied_beds, 0)::INTEGER AS occupied_beds,
@@ -1337,9 +1366,11 @@ room_base AS (
         COALESCE(am.has_balcony, FALSE) AS has_balcony,
         COALESCE(am.has_private_bathroom, FALSE) AS has_private_bathroom,
         COALESCE(am.amenities, '[]'::JSONB) AS amenities,
-        r.created_at
+        r.created_at,
+        r.updated_at
     FROM public.rooms r
     JOIN public.blocks b ON b.id = r.block_id
+    JOIN public.organizations o ON o.id = b.organization_id
     JOIN student_organization so
         ON so.organization_id = b.organization_id
        AND so.gender = b.gender
@@ -1546,10 +1577,16 @@ def get_student_rooms(
             room["amenities"] = _normalize_amenities(
                 room.get("amenities")
             )
+            room["accommodation_rules"] = _normalize_amenities(
+                room.get("accommodation_rules")
+            )
             room["facilities"] = _normalize_amenities(
                 room.get("facilities")
             )
             room["roomNumber"] = room.get("room_number")
+            room["locationLabel"] = room.get("location_label")
+            room["side"] = room.get("location_label")
+            room["accommodationRules"] = room["accommodation_rules"]
             room["floor"] = room.get("floor_number")
             room["occupied"] = room.get("occupied_beds", 0)
             room["pending"] = room.get("pending_beds", 0)
@@ -1587,21 +1624,274 @@ def get_student_rooms(
         "rooms": rooms,
     }
 
+def _json_array(value):
+    """Normalize a JSON/JSONB array returned by PostgreSQL."""
+    return _normalize_amenities(value)
+
+
+def _room_review_data(cursor, *, room_id):
+    """Return published room-review statistics and a short recent-review feed."""
+    cursor.execute(
+        """
+        SELECT
+            COUNT(*)::INTEGER,
+            COALESCE(ROUND(AVG(review.rating)::NUMERIC, 1), 0)::FLOAT8,
+            COUNT(*) FILTER (WHERE review.rating = 1)::INTEGER,
+            COUNT(*) FILTER (WHERE review.rating = 2)::INTEGER,
+            COUNT(*) FILTER (WHERE review.rating = 3)::INTEGER,
+            COUNT(*) FILTER (WHERE review.rating = 4)::INTEGER,
+            COUNT(*) FILTER (WHERE review.rating = 5)::INTEGER
+        FROM public.room_reviews review
+        JOIN public.bed_reservations reservation
+            ON reservation.id = review.reservation_id
+        JOIN public.beds bed
+            ON bed.id = reservation.bed_id
+        WHERE bed.room_id = %s
+          AND review.status = 'PUBLISHED'
+        """,
+        [room_id],
+    )
+    total, average, one, two, three, four, five = cursor.fetchone()
+
+    cursor.execute(
+        """
+        SELECT
+            review.id,
+            review.rating,
+            review.comment,
+            review.created_at,
+            author.id AS author_id,
+            author.first_name,
+            author.last_name,
+            author_profile.profile_image
+        FROM public.room_reviews review
+        JOIN public.bed_reservations reservation
+            ON reservation.id = review.reservation_id
+        JOIN public.student_profiles author_profile
+            ON author_profile.id = reservation.student_profile_id
+        JOIN public.users author
+            ON author.id = author_profile.user_id
+        JOIN public.beds bed
+            ON bed.id = reservation.bed_id
+        WHERE bed.room_id = %s
+          AND review.status = 'PUBLISHED'
+        ORDER BY review.created_at DESC, review.id DESC
+        LIMIT 5
+        """,
+        [room_id],
+    )
+    reviews = []
+    for row in cursor.fetchall():
+        reviews.append({
+            "id": int(row[0]),
+            "rating": float(row[1] or 0),
+            "comment": row[2] or "",
+            "createdAt": row[3],
+            "author": {
+                "id": int(row[4]),
+                "fullName": " ".join(part for part in (row[5], row[6]) if part),
+                "avatarUrl": row[7],
+            },
+        })
+
+    stats = {
+        "totalReviews": int(total or 0),
+        "averageRating": float(average or 0),
+        "ratingDistribution": {
+            "1": int(one or 0),
+            "2": int(two or 0),
+            "3": int(three or 0),
+            "4": int(four or 0),
+            "5": int(five or 0),
+        },
+    }
+    return stats, reviews
+
+
+def _roommate_review_data(cursor, *, profile_ids, organization_id, gender):
+    """Fetch published reviews received by a room's current occupants."""
+    stats_by_profile = {
+        int(profile_id): {
+            "averageRating": 0.0,
+            "totalReviews": 0,
+            "ratingDistribution": {str(i): 0 for i in range(1, 6)},
+        }
+        for profile_id in profile_ids
+    }
+    reviews_by_profile = {int(profile_id): [] for profile_id in profile_ids}
+    if not profile_ids:
+        return stats_by_profile, reviews_by_profile
+
+    base_from = """
+        FROM public.student_reviews review
+        JOIN public.bed_reservations target_reservation
+            ON target_reservation.id = review.reviewed_reservation_id
+        JOIN public.student_profiles target_profile
+            ON target_profile.id = target_reservation.student_profile_id
+        JOIN public.beds target_bed
+            ON target_bed.id = target_reservation.bed_id
+        JOIN public.rooms target_room
+            ON target_room.id = target_bed.room_id
+        JOIN public.blocks target_block
+            ON target_block.id = target_room.block_id
+        JOIN public.bed_reservations author_reservation
+            ON author_reservation.id = review.reviewer_reservation_id
+        JOIN public.student_profiles author_profile
+            ON author_profile.id = author_reservation.student_profile_id
+        JOIN public.users author
+            ON author.id = author_profile.user_id
+        JOIN public.beds author_bed
+            ON author_bed.id = author_reservation.bed_id
+        JOIN public.rooms author_room
+            ON author_room.id = author_bed.room_id
+        JOIN public.blocks author_block
+            ON author_block.id = author_room.block_id
+        WHERE review.status = 'PUBLISHED'
+          AND target_profile.id = ANY(%s::BIGINT[])
+          AND target_block.organization_id = %s
+          AND author_block.organization_id = %s
+          AND target_block.gender = %s
+          AND author_block.gender = %s
+          AND UPPER(target_profile.gender) = %s
+          AND UPPER(author_profile.gender) = %s
+    """
+    params = [
+        profile_ids,
+        organization_id,
+        organization_id,
+        gender,
+        gender,
+        gender,
+        gender,
+    ]
+
+    cursor.execute(
+        """
+        SELECT
+            target_profile.id,
+            COUNT(review.id)::INTEGER,
+            COALESCE(ROUND(AVG(review.rating)::NUMERIC, 1), 0)::FLOAT8,
+            COUNT(*) FILTER (WHERE review.rating = 1)::INTEGER,
+            COUNT(*) FILTER (WHERE review.rating = 2)::INTEGER,
+            COUNT(*) FILTER (WHERE review.rating = 3)::INTEGER,
+            COUNT(*) FILTER (WHERE review.rating = 4)::INTEGER,
+            COUNT(*) FILTER (WHERE review.rating = 5)::INTEGER
+        """ + base_from + " GROUP BY target_profile.id",
+        params,
+    )
+    for row in cursor.fetchall():
+        profile_id = int(row[0])
+        stats_by_profile[profile_id] = {
+            "totalReviews": int(row[1] or 0),
+            "averageRating": float(row[2] or 0),
+            "ratingDistribution": {
+                str(i): int(row[i + 2] or 0) for i in range(1, 6)
+            },
+        }
+
+    cursor.execute(
+        """
+        WITH ranked_reviews AS (
+            SELECT
+                target_profile.id AS target_profile_id,
+                review.id,
+                review.rating,
+                review.comment,
+                review.created_at,
+                author.id AS author_id,
+                author.first_name AS author_first_name,
+                author.last_name AS author_last_name,
+                author_profile.profile_image AS author_avatar,
+                author_room.room_number AS author_room_number,
+                author_room.floor_number AS author_floor,
+                author_block.name AS author_building,
+                target_room.id AS target_room_id,
+                author_room.id AS author_room_id,
+                target_room.floor_number AS target_floor,
+                author_room.floor_number AS author_floor_number,
+                target_block.id AS target_block_id,
+                author_block.id AS author_block_id,
+                author_reservation.end_date AS author_end_date,
+                target_reservation.end_date AS target_end_date,
+                ROW_NUMBER() OVER (
+                    PARTITION BY target_profile.id
+                    ORDER BY review.created_at DESC, review.id DESC
+                ) AS review_rank
+        """ + base_from + """
+        )
+        SELECT
+            target_profile_id, id, rating, comment, created_at,
+            author_id, author_first_name, author_last_name, author_avatar,
+            author_room_number, author_floor, author_building,
+            CASE
+                WHEN author_room_id = target_room_id AND (
+                    (author_end_date IS NOT NULL AND author_end_date <= CURRENT_DATE)
+                    OR (target_end_date IS NOT NULL AND target_end_date <= CURRENT_DATE)
+                ) THEN 'FORMER_ROOMMATE'
+                WHEN author_room_id = target_room_id THEN 'ROOMMATE'
+                WHEN author_block_id = target_block_id
+                     AND author_floor_number IS NOT DISTINCT FROM target_floor
+                    THEN 'FLOOR_MATE'
+                ELSE 'OTHER_RESIDENT'
+            END AS relationship_type
+        FROM ranked_reviews
+        WHERE review_rank <= 3
+        ORDER BY target_profile_id, created_at DESC, id DESC
+        """,
+        params,
+    )
+    for row in cursor.fetchall():
+        profile_id = int(row[0])
+        relation = row[12]
+        if relation == "FLOOR_MATE":
+            title = "هم‌طبقه‌ای"
+        elif relation == "FORMER_ROOMMATE":
+            title = "هم‌اتاقی سابق"
+        elif relation == "OTHER_RESIDENT":
+            title = "ساکن دیگر خوابگاه"
+        else:
+            title = "هم‌اتاقی"
+        reviews_by_profile.setdefault(profile_id, []).append({
+            "id": int(row[1]),
+            "rating": int(row[2] or 0),
+            "comment": row[3] or "",
+            "createdAt": row[4],
+            "author": {
+                "id": int(row[5]),
+                "fullName": " ".join(
+                    part for part in (row[6], row[7]) if part
+                ),
+                "avatarUrl": row[8],
+            },
+            "context": {
+                "type": relation.lower().replace("_", "-"),
+                "title": title,
+                "description": " · ".join(
+                    part for part in (
+                        f"اتاق {row[9]}" if row[9] else None,
+                        f"طبقه {row[10]}" if row[10] is not None else None,
+                        row[11],
+                    ) if part
+                ),
+            },
+        })
+
+    return stats_by_profile, reviews_by_profile
+
+
 def get_student_room_detail(
     *,
     user_id,
     room_id,
 ):
-    """
-    Retrieve room details and active beds
-    within the authenticated student's organization.
-    """
+    """Return a complete, student-visible room detail payload."""
     with connection.cursor() as cursor:
-        _require_student_gender(cursor, user_id=user_id)
-        # 1. Retrieve the room within the student's organization and gender.
+        student_gender = _require_student_gender(cursor, user_id=user_id)
+        # Room must remain inside the authenticated student's organization and
+        # gender-compatible block. The shared CTE also excludes inactive and
+        # maintenance rooms.
         cursor.execute(
-            _STUDENT_ROOM_CTE
-            + """
+            _STUDENT_ROOM_CTE + """
             SELECT *
             FROM room_data
             WHERE id = %s
@@ -1610,35 +1900,197 @@ def get_student_room_detail(
         )
         row = cursor.fetchone()
         if row is None:
-            raise NotFound(
-                "اتاق موردنظر در مجموعه شما پیدا نشد."
-            )
-        columns = [
-            column[0]
-            for column in cursor.description
-        ]
+            raise NotFound("اتاق موردنظر در مجموعه شما پیدا نشد.")
+        columns = [column[0] for column in cursor.description]
         room = dict(zip(columns, row))
-        room["amenities"] = _normalize_amenities(
-            room.get("amenities")
-        )
-        room["facilities"] = _normalize_amenities(
-            room.get("facilities")
+        room["amenities"] = _normalize_amenities(room.get("amenities"))
+        room["facilities"] = _normalize_amenities(room.get("facilities"))
+        room["accommodation_rules"] = _json_array(
+            room.get("accommodation_rules")
         )
         room["roomNumber"] = room.get("room_number")
+        room["buildingName"] = room.get("building")
+        room["buildingId"] = room.get("block_id")
+        room["organizationId"] = room.get("organization_id")
         room["floor"] = room.get("floor_number")
-        room["occupied"] = room.get("occupied_beds", 0)
-        room["pending"] = room.get("pending_beds", 0)
+        room["floorNumber"] = room.get("floor_number")
+        room["locationLabel"] = room.get("location_label")
+        room["side"] = room.get("location_label")
+        room["campus"] = room.get("organization_name")
+        room["organizationAddress"] = room.get("organization_address")
+        room["gender"] = (room.get("block_gender") or "").lower() or None
+        room["genderLabel"] = (
+            "ویژه دانشجویان پسر"
+            if room["gender"] == "male"
+            else "ویژه دانشجویان دختر"
+            if room["gender"] == "female"
+            else None
+        )
+        room["occupied"] = int(room.get("occupied_beds") or 0)
+        room["pending"] = int(room.get("pending_beds") or 0)
+        room["available"] = int(room.get("available_beds") or 0)
+        room["capacity"] = int(room.get("capacity") or 0)
+        room["updatedAt"] = room.get("updated_at")
+        room["createdAt"] = room.get("created_at")
         room["area"] = (
             float(room["area_sqm"])
             if room.get("area_sqm") is not None
             else None
         )
         room["balcony"] = bool(room.get("has_balcony"))
-        room["privateBath"] = bool(
-            room.get("has_private_bathroom")
-        )
+        room["privateBath"] = bool(room.get("has_private_bathroom"))
         room["status"] = room.get("availability_status")
-        # 2. Retrieve active beds and their current status.
+        room["rules"] = room["accommodation_rules"]
+        room["accommodationRules"] = room["accommodation_rules"]
+        room["description"] = room.get("description")
+
+        # Current approved residents and their academic/lifestyle profiles.
+        cursor.execute(
+            """
+            SELECT DISTINCT ON (sp.id)
+                u.id AS user_id,
+                sp.id AS student_profile_id,
+                u.first_name,
+                u.last_name,
+                registry.student_number,
+                sp.major,
+                sp.degree,
+                sp.entry_year,
+                sp.description,
+                sp.profile_image,
+                bd.id AS bed_id,
+                bd.bed_number,
+                br.id AS reservation_id,
+                br.start_date,
+                br.end_date,
+                lp.sleep_schedule,
+                lp.cleanliness_sensitivity,
+                lp.noise_tolerance,
+                lp.study_habits,
+                lp.social_level,
+                lp.guest_policy,
+                lp.smoking_habit,
+                lp.sensitivities,
+                lp.interests
+            FROM public.bed_reservations br
+            JOIN public.beds bd
+                ON bd.id = br.bed_id AND bd.is_active = TRUE
+            JOIN public.student_profiles sp
+                ON sp.id = br.student_profile_id
+            JOIN public.users u
+                ON u.id = sp.user_id
+               AND u.role = 'STUDENT'
+               AND u.is_active = TRUE
+            JOIN public.rooms resident_room
+                ON resident_room.id = bd.room_id
+            JOIN public.blocks b
+                ON b.id = resident_room.block_id
+               AND b.organization_id = %s
+            JOIN LATERAL (
+                SELECT sr.student_number
+                FROM public.student_registry sr
+                WHERE sr.user_id = u.id
+                  AND sr.organization_id = b.organization_id
+                  AND sr.verification_status = 'VERIFIED'
+                  AND sr.claimed_at IS NOT NULL
+                ORDER BY sr.claimed_at DESC, sr.id DESC
+                LIMIT 1
+            ) registry ON TRUE
+            LEFT JOIN public.lifestyle_profiles lp
+                ON lp.student_profile_id = sp.id
+            WHERE bd.room_id = %s
+              AND br.status = 'APPROVED'
+              AND br.start_date <= CURRENT_DATE
+              AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+              AND UPPER(sp.gender) = %s
+            ORDER BY sp.id, bd.bed_number, br.id DESC
+            """,
+            [room.get("organization_id"), room_id, student_gender],
+        )
+        roommate_columns = [column[0] for column in cursor.description]
+        raw_roommates = [
+            dict(zip(roommate_columns, roommate_row))
+            for roommate_row in cursor.fetchall()
+        ]
+
+        # Review summaries and the latest three published reviews per resident.
+        profile_ids = [int(item["student_profile_id"]) for item in raw_roommates]
+        roommate_review_stats, roommate_reviews = _roommate_review_data(
+            cursor,
+            profile_ids=profile_ids,
+            organization_id=room.get("organization_id"),
+            gender=student_gender,
+        )
+
+        # The AI cache maps scores to internal profile IDs saved by Django.
+        # Older cache entries without that internal map deliberately return no
+        # per-person score; do not guess by matching sorted percentages.
+        ai_matching_by_room = _get_student_ai_matching_index(
+            user_id=user_id,
+            organization_id=room.get("organization_id"),
+        )
+        ai_room_data = ai_matching_by_room.get(int(room["id"]), {})
+        ai_roommate_map = ai_room_data.get(
+            "roommateMatchesByProfileId", {}
+        )
+
+        roommates = []
+        roommate_by_bed_id = {}
+        for item in raw_roommates:
+            profile_id = int(item["student_profile_id"])
+            match = ai_roommate_map.get(profile_id) or ai_roommate_map.get(
+                str(profile_id)
+            )
+            roommate = {
+                "id": int(item["user_id"]),
+                "firstName": item.get("first_name"),
+                "lastName": item.get("last_name"),
+                "fullName": " ".join(
+                    part for part in (
+                        item.get("first_name"), item.get("last_name")
+                    ) if part
+                ),
+                "studentNumber": item.get("student_number"),
+                "major": item.get("major"),
+                "degree": item.get("degree"),
+                "entryYear": item.get("entry_year"),
+                "description": item.get("description"),
+                "profileImage": item.get("profile_image"),
+                "bed": {
+                    "id": int(item["bed_id"]),
+                    "number": item.get("bed_number"),
+                    "label": f"تخت {item.get('bed_number') or ''}".strip(),
+                },
+                "reservation": {
+                    "id": int(item["reservation_id"]),
+                    "startDate": item.get("start_date"),
+                    "endDate": item.get("end_date"),
+                },
+                "lifestyle": {
+                    "sleepSchedule": item.get("sleep_schedule"),
+                    "cleanlinessSensitivity": item.get("cleanliness_sensitivity"),
+                    "noiseTolerance": item.get("noise_tolerance"),
+                    "studyHabits": item.get("study_habits"),
+                    "socialLevel": item.get("social_level"),
+                    "guestPolicy": item.get("guest_policy"),
+                    "smokingHabit": item.get("smoking_habit"),
+                    "sensitivities": _json_array(item.get("sensitivities")),
+                    "interests": _json_array(item.get("interests")),
+                },
+                "compatibilityPercent": (
+                    int(match["compatibilityPercent"])
+                    if match and match.get("compatibilityPercent") is not None
+                    else None
+                ),
+                "compatibilityReason": match.get("reason") if match else None,
+                "reviewStats": roommate_review_stats.get(profile_id),
+                "reviews": roommate_reviews.get(profile_id, []),
+            }
+            roommates.append(roommate)
+            roommate_by_bed_id[int(item["bed_id"])] = roommate
+
+        # Active beds and reservation state. Only approved occupants expose a
+        # student profile; pending reservations remain anonymous to other users.
         cursor.execute(
             """
             SELECT
@@ -1658,60 +2110,73 @@ def get_student_room_detail(
                 WHERE br.bed_id = bd.id
                   AND br.status IN ('APPROVED', 'PENDING')
                   AND br.start_date <= CURRENT_DATE
-                  AND (
-                      br.end_date IS NULL
-                      OR br.end_date > CURRENT_DATE
-                  )
-                ORDER BY
-                    CASE br.status
-                        WHEN 'APPROVED' THEN 1
-                        ELSE 2
-                    END
+                  AND (br.end_date IS NULL OR br.end_date > CURRENT_DATE)
+                ORDER BY CASE br.status WHEN 'APPROVED' THEN 1 ELSE 2 END
                 LIMIT 1
             ) active_reservation ON TRUE
             WHERE bd.room_id = %s
               AND bd.is_active = TRUE
-            ORDER BY bd.bed_number, bd.id
+            ORDER BY
+                CASE WHEN bd.bed_number ~ '^[0-9]+$' THEN 0 ELSE 1 END,
+                CASE WHEN bd.bed_number ~ '^[0-9]+$' THEN bd.bed_number::BIGINT END,
+                bd.bed_number,
+                bd.id
             """,
             [room_id],
         )
-        bed_columns = [
-            column[0]
-            for column in cursor.description
-        ]
-        beds = [
-            dict(zip(bed_columns, bed_row))
-            for bed_row in cursor.fetchall()
-        ]
-        # 3. Retrieve actual room review statistics.
-        cursor.execute(
-            """
-            SELECT
-                ROUND(AVG(rr.rating)::NUMERIC, 2)::FLOAT8,
-                COUNT(rr.id)
-            FROM public.room_reviews rr
-            JOIN public.bed_reservations br
-                ON br.id = rr.reservation_id
-            JOIN public.beds bd
-                ON bd.id = br.bed_id
-            WHERE bd.room_id = %s
-            """,
-            [room_id],
+        bed_columns = [column[0] for column in cursor.description]
+        beds = []
+        for bed_row in cursor.fetchall():
+            bed = dict(zip(bed_columns, bed_row))
+            bed["id"] = int(bed["id"])
+            bed["roomId"] = int(bed["room_id"])
+            bed["bedNumber"] = bed.get("bed_number")
+            bed["label"] = (
+                "در حال بررسی" if bed["status"] == "pending"
+                else "اشغال‌شده" if bed["status"] == "occupied"
+                else "آزاد"
+            )
+            resident = roommate_by_bed_id.get(bed["id"])
+            bed["student"] = (
+                {
+                    "id": resident["id"],
+                    "fullName": resident["fullName"],
+                    "firstName": resident["firstName"],
+                    "lastName": resident["lastName"],
+                    "major": resident["major"],
+                    "degree": resident["degree"],
+                    "profileImage": resident["profileImage"],
+                    "compatibilityPercent": resident["compatibilityPercent"],
+                }
+                if bed["status"] == "occupied" and resident
+                else None
+            )
+            bed["name"] = resident["fullName"] if resident else ""
+            bed["major"] = resident["major"] if resident else (bed.get("description") or "")
+            bed["photo"] = resident["profileImage"] if resident else None
+            beds.append(bed)
+
+        review_stats, room_reviews = _room_review_data(
+            cursor, room_id=room_id
         )
-        rating, review_count = cursor.fetchone()
-    room["rating"] = rating
-    room["review_count"] = review_count
+
+    room["rating"] = review_stats["averageRating"]
+    room["review_count"] = review_stats["totalReviews"]
+    room["reviewCount"] = review_stats["totalReviews"]
+    room["reviewStats"] = review_stats
+    room["reviews"] = room_reviews
+    room["roommates"] = roommates
     room["beds"] = beds
-    ai_matching_by_room = _get_student_ai_matching_index(
-        user_id=user_id,
-        organization_id=room.get("organization_id"),
-    )
     room["aiMatching"] = _serialize_ai_matching_for_room(
         room.get("id"), ai_matching_by_room
     )
+
     return {
         "room": room,
         "beds": beds,
+        "roommates": roommates,
+        "reviewStats": review_stats,
+        "reviews": room_reviews,
     }
 
 
@@ -1755,6 +2220,7 @@ def _organization_room_payload(cursor, *, organization_id, block_id, room_id):
             r.floor_number,
             r.description,
             r.area_sqm,
+            r.location_label,
             EXISTS (
                 SELECT 1
                 FROM public.room_amenities ra
@@ -1884,6 +2350,8 @@ def _organization_room_payload(cursor, *, organization_id, block_id, room_id):
         "capacity": capacity,
         "occupied": occupied,
         "pending": pending,
+        "locationLabel": room.get("location_label"),
+        "side": room.get("location_label"),
         "area": (
             float(room["area_sqm"])
             if room.get("area_sqm") is not None
@@ -2166,6 +2634,9 @@ def update_organization_room(
                 if "area_sqm" in data:
                     update_fields.append("area_sqm = %s")
                     update_values.append(data["area_sqm"])
+                if "location_label" in data:
+                    update_fields.append("location_label = %s")
+                    update_values.append(data["location_label"])
                 if "facilities" in data:
                     update_fields.append("facilities = %s::jsonb")
                     update_values.append(json.dumps(data["facilities"], ensure_ascii=False))

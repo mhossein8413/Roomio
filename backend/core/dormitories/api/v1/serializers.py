@@ -11,6 +11,10 @@ class BlockCreateSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=30, required=True, allow_blank=False, trim_whitespace=True)
     floors = serializers.IntegerField(required=True, min_value=1, max_value=30)
     description = serializers.CharField(required=False, allow_null=True, allow_blank=True, trim_whitespace=True)
+    accommodationRules = serializers.ListField(
+        child=serializers.CharField(max_length=500, allow_blank=False, trim_whitespace=True),
+        required=False, default=list, max_length=30,
+    )
     gender = serializers.CharField(required=True, allow_blank=False, max_length=10, trim_whitespace=True)
 
     def validate_gender(self, value):
@@ -41,6 +45,14 @@ class BlockCreateSerializer(serializers.Serializer):
                 key: "این فیلد برای بلوک پشتیبانی نمی‌شود."
                 for key in sorted(unknown)
             })
+        rules = []
+        seen_rules = set()
+        for rule in attrs.get("accommodationRules", []):
+            rule = rule.strip()
+            if rule and rule.casefold() not in seen_rules:
+                rules.append(rule)
+                seen_rules.add(rule.casefold())
+        attrs["accommodationRules"] = rules
         return attrs
 
 
@@ -51,6 +63,10 @@ class BlockUpdateSerializer(serializers.Serializer):
     code = serializers.CharField(required=False, max_length=30, allow_blank=False, trim_whitespace=True)
     floors = serializers.IntegerField(required=False, min_value=1, max_value=30)
     description = serializers.CharField(required=False, allow_null=True, allow_blank=True, trim_whitespace=True)
+    accommodationRules = serializers.ListField(
+        child=serializers.CharField(max_length=500, allow_blank=False, trim_whitespace=True),
+        required=False, max_length=30,
+    )
 
     def validate_name(self, value):
         value = value.strip()
@@ -85,6 +101,15 @@ class BlockUpdateSerializer(serializers.Serializer):
                 key: "این فیلد برای ویرایش بلوک پشتیبانی نمی‌شود."
                 for key in sorted(unknown)
             })
+        if "accommodationRules" in attrs:
+            rules = []
+            seen_rules = set()
+            for rule in attrs["accommodationRules"]:
+                rule = rule.strip()
+                if rule and rule.casefold() not in seen_rules:
+                    rules.append(rule)
+                    seen_rules.add(rule.casefold())
+            attrs["accommodationRules"] = rules
         if not attrs:
             raise serializers.ValidationError("حداقل یک فیلد برای ویرایش بلوک ارسال کنید.")
         return attrs
@@ -99,6 +124,9 @@ class RoomCreateSerializer(serializers.Serializer):
     # Backward-compatible aliases for the old API contract.
     room_number = serializers.CharField(required=False, max_length=20, allow_blank=False, trim_whitespace=True)
     floor_number = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=32767)
+    locationLabel = serializers.CharField(required=False, allow_null=True, allow_blank=True, max_length=150, trim_whitespace=True)
+    side = serializers.CharField(required=False, allow_null=True, allow_blank=True, max_length=150, trim_whitespace=True, write_only=True)
+    location_label = serializers.CharField(required=False, allow_null=True, allow_blank=True, max_length=150, trim_whitespace=True, write_only=True)
 
     capacity = serializers.IntegerField(required=True, min_value=1, max_value=100)
     area = serializers.DecimalField(
@@ -153,6 +181,14 @@ class RoomCreateSerializer(serializers.Serializer):
         if floor_number is None:
             raise serializers.ValidationError({"floor": "طبقه اتاق الزامی است."})
 
+        location_values = [
+            attrs.pop(key, None) for key in ("locationLabel", "side", "location_label")
+        ]
+        sent_locations = [value.strip() if value is not None else None for value in location_values if value is not None]
+        if sent_locations and any(value != sent_locations[0] for value in sent_locations[1:]):
+            raise serializers.ValidationError({"locationLabel": "فیلدهای locationLabel، side و location_label نباید متفاوت باشند."})
+        location_label = sent_locations[0] if sent_locations else None
+
         area_was_sent = "area" in self.initial_data
         legacy_area_was_sent = "area_sqm" in self.initial_data
         area = attrs.pop("area", None)
@@ -188,6 +224,7 @@ class RoomCreateSerializer(serializers.Serializer):
         description = attrs.get("description")
         attrs["room_number"] = room_number.strip()
         attrs["floor_number"] = floor_number
+        attrs["location_label"] = location_label or None
         attrs["facilities"] = cleaned_facilities
         attrs["status"] = attrs.get("status", "available")
         attrs["description"] = description.strip() if description else None
@@ -362,6 +399,15 @@ class RoomUpdateSerializer(serializers.Serializer):
     floor_number = serializers.IntegerField(
         required=False, allow_null=True, min_value=1, max_value=32767
     )
+    locationLabel = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True, max_length=150, trim_whitespace=True
+    )
+    side = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True, max_length=150, trim_whitespace=True, write_only=True
+    )
+    location_label = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True, max_length=150, trim_whitespace=True, write_only=True
+    )
     capacity = serializers.IntegerField(
         required=False, min_value=1, max_value=100
     )
@@ -425,6 +471,18 @@ class RoomUpdateSerializer(serializers.Serializer):
         selected_floor = floor if floor is not None else legacy_floor
         if selected_floor is not None or "floor" in self.initial_data or "floor_number" in self.initial_data:
             attrs["floor_number"] = selected_floor
+
+        location_values = [
+            attrs.pop(key, None) for key in ("locationLabel", "side", "location_label")
+        ]
+        location_was_sent = any(
+            key in self.initial_data for key in ("locationLabel", "side", "location_label")
+        )
+        sent_locations = [value.strip() if value is not None else None for value in location_values if value is not None]
+        if sent_locations and any(value != sent_locations[0] for value in sent_locations[1:]):
+            raise serializers.ValidationError({"locationLabel": "فیلدهای locationLabel، side و location_label نباید متفاوت باشند."})
+        if location_was_sent:
+            attrs["location_label"] = (sent_locations[0] or None) if sent_locations else None
 
         area_was_sent = "area" in self.initial_data
         legacy_area_was_sent = "area_sqm" in self.initial_data

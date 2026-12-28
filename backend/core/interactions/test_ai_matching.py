@@ -242,6 +242,37 @@ class AIRoomMatchingPersistenceShapeTests(unittest.TestCase):
         self.assertNotIn("reason", result)
         self.assertNotIn("studentId", result)
 
+
+    def test_individual_scores_are_indexed_by_private_profile_id(self):
+        index = _build_ai_room_matching_index(
+            room_results=[{"id": 8, "compatibilityPercent": 75}],
+            student_results=[
+                {
+                    "roomId": 8,
+                    "compatibilityPercent": 93,
+                    "studentProfileId": 501,
+                    "reason": "هماهنگی خواب",
+                },
+                {
+                    "roomId": 8,
+                    "compatibilityPercent": 42,
+                    "studentProfileId": 502,
+                    "reason": "تفاوت در برنامه روزانه",
+                },
+            ],
+        )
+        self.assertEqual(
+            index[8]["roommateMatchesByProfileId"][501],
+            {"compatibilityPercent": 93, "reason": "هماهنگی خواب"},
+        )
+        self.assertEqual(
+            index[8]["roommateMatchesByProfileId"][502]["compatibilityPercent"],
+            42,
+        )
+        public_payload = _serialize_ai_matching_for_room(8, index)
+        self.assertNotIn("studentProfileId", str(public_payload))
+        self.assertNotIn("roommateMatchesByProfileId", public_payload)
+
     def test_room_without_cached_analysis_returns_null(self):
         self.assertIsNone(_serialize_ai_matching_for_room(999, self.index))
         self.assertIsNone(_serialize_ai_matching_for_room(8, {}))

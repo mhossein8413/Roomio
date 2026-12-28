@@ -1,4 +1,5 @@
 import logging
+from django.core.files.storage import default_storage
 from django.db import DatabaseError
 from rest_framework import status
 from rest_framework.response import Response
@@ -35,6 +36,50 @@ from .serializers import (
 from rest_framework.exceptions import NotFound
 
 logger = logging.getLogger(__name__)
+
+
+def _absolute_media_url(request, value):
+    """Convert stored media paths to absolute URLs for the student client."""
+    if not value:
+        return None
+    value = str(value)
+    if value.startswith(("http://", "https://")):
+        return value
+    try:
+        return request.build_absolute_uri(default_storage.url(value))
+    except Exception:
+        logger.exception("Could not build an absolute profile-image URL.")
+        return None
+
+
+def _make_room_detail_media_absolute(request, result):
+    """Normalize every profile/review avatar nested in the room-detail payload."""
+    def normalize_review(review):
+        author = review.get("author") or {}
+        if "avatarUrl" in author:
+            author["avatarUrl"] = _absolute_media_url(request, author.get("avatarUrl"))
+
+    room = result.get("room") or {}
+    for roommate in result.get("roommates") or room.get("roommates") or []:
+        if "profileImage" in roommate:
+            roommate["profileImage"] = _absolute_media_url(
+                request, roommate.get("profileImage")
+            )
+        for review in roommate.get("reviews") or []:
+            normalize_review(review)
+
+    reviews = result.get("reviews") or room.get("reviews") or []
+    for review in reviews:
+        normalize_review(review)
+
+    for bed in result.get("beds") or room.get("beds") or []:
+        student = bed.get("student") or {}
+        if "profileImage" in student:
+            student["profileImage"] = _absolute_media_url(
+                request, student.get("profileImage")
+            )
+        if "photo" in bed:
+            bed["photo"] = _absolute_media_url(request, bed.get("photo"))
 
 class BlockCreateView(APIView):
     """
@@ -596,6 +641,8 @@ class StudentRoomDetailView(APIView):
                 },
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+        _make_room_detail_media_absolute(request, result)
 
         return Response(
             {

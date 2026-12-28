@@ -330,6 +330,7 @@ def _get_room_occupants(*, room_ids, organization_id, exclude_student_profile_id
             """
             SELECT DISTINCT ON (r.id, sp.id)
                 r.id AS room_id,
+                sp.id AS student_profile_id,
                 sp.major,
                 sp.degree,
                 sp.entry_year,
@@ -604,11 +605,42 @@ def _call_groq(*, requester_payload, rooms_payload):
             raise AIProviderError("پاسخ مدل هوش مصنوعی خالی بود؛ دوباره تلاش کنید.")
         parsed = json.loads(content)
     except HTTPError as exc:
-        request_id = exc.headers.get("x-request-id") or exc.headers.get("x-groq-id")
-        logger.warning("Groq matching returned HTTP %s (request_id=%s).", exc.code, request_id)
+        headers = exc.headers or {}
+
+        request_id = (
+            headers.get("x-request-id")
+            or headers.get("x-groq-id")
+        )
+
+        cf_ray = headers.get("cf-ray")
+        server = headers.get("server")
+
+        try:
+            error_body = exc.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+        except Exception:
+            error_body = "Could not read error response"
+
+        logger.error(
+            "Groq API Error | status=%s | request_id=%s "
+            "| cf_ray=%s | server=%s | body=%s",
+            exc.code,
+            request_id,
+            cf_ray,
+            server,
+            error_body[:1500],
+        )
+
         if exc.code == 429:
-            raise AIProviderError("سهمیه درخواست هوش مصنوعی موقتاً تمام شده است؛ کمی بعد دوباره تلاش کنید.") from exc
-        raise AIProviderError("سرویس هوش مصنوعی موقتاً پاسخ‌گو نیست.") from exc
+            raise AIProviderError(
+                "سهمیه درخواست هوش مصنوعی موقتاً تمام شده است."
+            ) from exc
+
+        raise AIProviderError(
+            "سرویس هوش مصنوعی موقتاً پاسخ‌گو نیست."
+        ) from exc
     except (URLError, TimeoutError) as exc:
         logger.warning("Groq connection failed (%s).", type(exc).__name__)
         raise AIProviderError("ارتباط با سرویس هوش مصنوعی برقرار نشد.") from exc
@@ -782,6 +814,7 @@ def generate_ai_recommendations(*, user_id, introduction):
             )
             student_scores[student_key] = {
                 **score_data,
+                "student_profile_id": source["roommate"].get("student_profile_id"),
                 "match_number": source["match_number"],
                 "room_id": source["room_id"],
                 "room_number": room["room_number"],
@@ -820,6 +853,9 @@ def generate_ai_recommendations(*, user_id, introduction):
             "buildingName": item["block_name"],
             "compatibilityPercent": item["percent"],
             "reason": item["reason"],
+            # Internal join key persisted only in Supabase. It is never sent
+            # to Groq and is stripped from the public recommendation response.
+            "studentProfileId": item.get("student_profile_id"),
         })
     student_results.sort(key=lambda item: item["compatibilityPercent"], reverse=True)
     for rank, item in enumerate(student_results, start=1):
@@ -827,6 +863,13 @@ def generate_ai_recommendations(*, user_id, introduction):
 
     # Persist all analyzed rooms (not only the top five) so the reservation
     # room-list API can show the last generated score for every analyzed room.
+    # Student profile IDs stay in the private database cache solely to map an
+    # anonymous AI result back to the correct current occupant.
+    stored_student_results = student_results
+    public_student_results = [
+        {key: value for key, value in item.items() if key != "studentProfileId"}
+        for item in student_results
+    ]
     generated_at = timezone.now()
     model = getattr(settings, "GROQ_MODEL", "openai/gpt-oss-120b")
     _save_ai_matching_results(
@@ -834,7 +877,7 @@ def generate_ai_recommendations(*, user_id, introduction):
         student_profile_id=requester["student_profile_id"],
         organization_id=requester["organization_id"],
         room_results=room_results,
-        student_results=student_results,
+        student_results=stored_student_results,
         model=model,
         generated_at=generated_at,
     )
@@ -842,7 +885,7 @@ def generate_ai_recommendations(*, user_id, introduction):
     return {
         "organizationId": requester["organization_id"],
         "rooms": top_rooms,
-        "students": student_results,
+        "students": public_student_results,
         "meta": {
             "roomsAnalyzed": len(rooms),
             "roomsReturned": len(top_rooms),
