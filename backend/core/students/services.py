@@ -645,6 +645,21 @@ def _get_profile_completion(profile, lifestyle):
     }
 
 
+def _build_room_assignment(data):
+    """Build the profile page's residence card contract from a query row."""
+    residence_status = data.get("residence_status")
+    if residence_status not in {"active", "inactive"}:
+        return None
+
+    return {
+        "building": str(data.get("residence_building") or ""),
+        "floor": str(data.get("residence_floor") or ""),
+        "room": str(data.get("residence_room") or ""),
+        "bed": str(data.get("residence_bed") or ""),
+        "status": residence_status,
+    }
+
+
 def get_student_profile(*, user_id):
     """
     Retrieve the authenticated student's profile.
@@ -693,7 +708,13 @@ def get_student_profile(*, user_id):
                 lp.sensitivities,
                 lp.interests,
                 lp.is_completed AS lifestyle_is_completed,
-                lp.completed_at
+                lp.completed_at,
+
+                residence.building AS residence_building,
+                residence.floor AS residence_floor,
+                residence.room AS residence_room,
+                residence.bed AS residence_bed,
+                residence.status AS residence_status
 
             FROM public.users u
 
@@ -713,6 +734,47 @@ def get_student_profile(*, user_id):
 
             LEFT JOIN public.lifestyle_profiles lp
                 ON lp.student_profile_id = sp.id
+
+            LEFT JOIN LATERAL (
+                SELECT
+                    residence_block.name AS building,
+                    residence_room.floor_number AS floor,
+                    residence_room.room_number AS room,
+                    residence_bed.bed_number AS bed,
+                    CASE
+                        WHEN residence_reservation.status = 'APPROVED'
+                         AND residence_reservation.start_date <= CURRENT_DATE
+                         AND (
+                            residence_reservation.end_date IS NULL
+                            OR residence_reservation.end_date > CURRENT_DATE
+                         )
+                        THEN 'active'
+                        ELSE 'inactive'
+                    END AS status
+                FROM public.bed_reservations residence_reservation
+                JOIN public.beds residence_bed
+                    ON residence_bed.id = residence_reservation.bed_id
+                JOIN public.rooms residence_room
+                    ON residence_room.id = residence_bed.room_id
+                JOIN public.blocks residence_block
+                    ON residence_block.id = residence_room.block_id
+                WHERE residence_reservation.student_profile_id = sp.id
+                  AND residence_reservation.status IN ('APPROVED', 'COMPLETED')
+                ORDER BY
+                    CASE
+                        WHEN residence_reservation.status = 'APPROVED'
+                         AND residence_reservation.start_date <= CURRENT_DATE
+                         AND (
+                            residence_reservation.end_date IS NULL
+                            OR residence_reservation.end_date > CURRENT_DATE
+                         )
+                        THEN 0
+                        ELSE 1
+                    END,
+                    residence_reservation.start_date DESC,
+                    residence_reservation.id DESC
+                LIMIT 1
+            ) residence ON TRUE
 
             WHERE u.id = %s
               AND u.role = 'STUDENT'
@@ -768,6 +830,8 @@ def get_student_profile(*, user_id):
         lifestyle=lifestyle,
     )
 
+    residence = _build_room_assignment(data)
+
     # Keep the profile endpoint's completion result consistent with the
     # authentication and /me checks. The save path calculates the desired
     # value before writing; this read path also verifies the persisted flag.
@@ -782,6 +846,7 @@ def get_student_profile(*, user_id):
         },
         "profile": profile,
         "lifestyle": lifestyle,
+        "residence": residence,
         "profile_completion": completion,
     }
 

@@ -307,6 +307,7 @@ def create_relocation_request(*, user_id, data):
     The authenticated student's currently approved reservation is resolved
     server-side; the client cannot choose another student's current reservation.
     """
+    requested_room_id = data["room_id"]
     requested_bed_id = data["requested_bed_id"]
     reason = (data.get("reason") or "").strip()
     requested_move_date = data.get("requested_move_date")
@@ -404,7 +405,8 @@ def create_relocation_request(*, user_id, data):
                         r.is_active AS room_is_active,
                         b.is_active AS block_is_active,
                         b.organization_id,
-                        b.gender AS block_gender
+                        b.gender AS block_gender,
+                        r.id AS room_id
                     FROM public.beds bd
                     JOIN public.rooms r ON r.id = bd.room_id
                     JOIN public.blocks b ON b.id = r.block_id
@@ -415,6 +417,10 @@ def create_relocation_request(*, user_id, data):
                 destination_row = cursor.fetchone()
                 if destination_row is None:
                     raise NotFound("تخت مقصد پیدا نشد.")
+                if destination_row[6] != requested_room_id:
+                    raise ValidationError({
+                        "room_id": "اتاق انتخاب‌شده با اتاق تخت مقصد مطابقت ندارد."
+                    })
                 if destination_row[4] != organization_id:
                     raise NotFound("تخت مقصد در مجموعه شما پیدا نشد.")
                 if destination_row[5] != student_gender:

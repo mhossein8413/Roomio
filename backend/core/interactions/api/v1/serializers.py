@@ -4,6 +4,7 @@ from rest_framework import serializers
 class RelocationRequestCreateSerializer(serializers.Serializer):
     """Accept the frontend camelCase transfer payload and legacy snake_case."""
 
+    room_id = serializers.IntegerField(min_value=1)
     requested_bed_id = serializers.IntegerField(min_value=1)
     requested_move_date = serializers.DateField(required=False, allow_null=True)
     reason = serializers.CharField(
@@ -16,6 +17,7 @@ class RelocationRequestCreateSerializer(serializers.Serializer):
     def to_internal_value(self, data):
         normalized = data.copy()
         aliases = {
+            "roomId": "room_id",
             "requestedBedId": "requested_bed_id",
             "requestedMoveDate": "requested_move_date",
             "description": "reason",

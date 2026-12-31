@@ -331,6 +331,7 @@ def _student_relocation_contract(item, *, direction=None):
         },
         "currentLocation": {
             "bedId": current.get("bed_id"),
+            "roomId": current.get("room_id"),
             "building": current.get("building") or "",
             "roomNumber": str(current.get("room_number") or ""),
             "floor": current.get("floor_number"),
@@ -338,6 +339,7 @@ def _student_relocation_contract(item, *, direction=None):
         },
         "targetLocation": {
             "bedId": target.get("bed_id"),
+            "roomId": target.get("room_id"),
             "building": target.get("building") or "",
             "roomNumber": str(target.get("room_number") or ""),
             "floor": target.get("floor_number"),
@@ -373,12 +375,14 @@ def _admin_relocation_contract(item):
             "avatar": requester.get("avatar"),
         },
         "currentRoom": {
+            "roomId": current.get("room_id"),
             "building": current.get("building") or "",
             "roomNumber": str(current.get("room_number") or ""),
             "floor": current.get("floor_number"),
             "bedNumber": current.get("bed_number"),
         },
         "targetRoom": {
+            "roomId": target.get("room_id"),
             "building": target.get("building") or "",
             "roomNumber": str(target.get("room_number") or ""),
             "floor": target.get("floor_number"),
