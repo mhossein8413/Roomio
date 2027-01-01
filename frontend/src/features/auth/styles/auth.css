@@ -1,7 +1,8 @@
 .auth-page {
   --auth-navy: #0b2748;
   --auth-navy-light: #12375d;
-  --auth-teal: #21aaa2;
+  --auth-logo: var(--primary);
+  --auth-teal:var(--primary-foreground);
   position: relative;
   display: flex;
   min-height: 100vh;
@@ -10,13 +11,10 @@
   justify-content: center;
   overflow: hidden;
   padding: 32px;
-  background-image:
-    linear-gradient(135deg, rgba(56, 132, 255, 0.35) 0%, rgba(56, 132, 255, 0.12) 25%, transparent 45%),
-    linear-gradient(135deg, rgba(217, 243, 240, 0.64), transparent 38%),
-    linear-gradient(315deg, rgba(205, 217, 232, 0.55), transparent 40%);
   background-color: var(--background);
-  color: #081d35;
+  color: var(--foreground);
   font-family: var(--font-sans);
+  
 }
 
 .auth-page-accent {
@@ -48,7 +46,7 @@
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.8);
   border-radius: 28px;
-  background: #d5f9f832;
+  background: #d5ddf932;
   box-shadow: 0 28px 80px rgba(8, 29, 53, 0.14);
 }
 
@@ -62,7 +60,7 @@
   background:
     radial-gradient(
       circle at 14% 18%,
-      rgba(33, 170, 162, 0.26),
+      rgba(33, 42, 170, 0.26),
       transparent 25%
     ),
     linear-gradient(145deg, #12375d, #081d35 70%);
@@ -94,8 +92,8 @@
   flex: 0 0 auto;
   place-items: center;
   border-radius: 14px;
-  background: var(--auth-teal);
-  color: white;
+  background: var(--auth-logo);
+  color:var(--auth-teal);
   font-size: 24px;
 }
 
@@ -443,14 +441,15 @@
 
 @media (max-width: 560px) {
   .auth-page {
-    padding: 0;
+    justify-content: flex-start;
+    padding: 20px;
   }
 
+
   .auth-card {
-    min-height: 100vh;
-    border: 0;
-    border-radius: 0;
-    box-shadow: none;
+    max-width: 620px;
+    min-height: auto;
+    grid-template-columns: 1fr;
   }
 
   .auth-form-panel {

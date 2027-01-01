@@ -77,27 +77,27 @@ router.replace(getHomePath(user));
       <label className="auth-field">
         <span className="auth-field-label">رمز عبور</span>
 
-        <span className="auth-input-shell">
-          <input
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            type={showPassword ? "text" : "password"}
-            autoComplete="current-password"
-            placeholder="رمز عبور خود را وارد کنید"
-            className="h-full w-full bg-transparent text-sm outline-none placeholder:text-muted"
-            disabled={loading}
-          />
+       <span className="auth-input-shell flex items-center gap-2">
+  <input
+    value={password}
+    onChange={(event) => setPassword(event.target.value)}
+    type={showPassword ? "text" : "password"}
+    autoComplete="current-password"
+    placeholder="رمز عبور خود را وارد کنید"
+    className="h-full w-full min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted"
+    disabled={loading}
+  />
 
-          <button
-            type="button"
-            onClick={() => setShowPassword((value) => !value)}
-            aria-label={showPassword ? "پنهان کردن رمز" : "نمایش رمز"}
-            disabled={loading}
-            className="shrink-0 text-muted transition-colors hover:text-foreground disabled:opacity-50"
-          >
-            {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-          </button>
-        </span>
+  <button
+    type="button"
+    onClick={() => setShowPassword((value) => !value)}
+    aria-label={showPassword ? "پنهان کردن رمز" : "نمایش رمز"}
+    disabled={loading}
+    className="flex shrink-0 items-center justify-center text-muted transition-colors hover:text-foreground disabled:opacity-50"
+  >
+    {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+  </button>
+</span>
       </label>
 
       {error && (

@@ -5,6 +5,7 @@ import { useState, type FormEvent } from "react";
 import { authApi } from "../api/authApi";
 import { getHomePath } from "../lib/redirect";
 import axios from "axios";
+import StarfieldBackground from "@/src/components/layouts/backgrands/StarfieldBackground";
 export default function ChangePasswordPage() {
   const [form, setForm] = useState({
     currentPassword: "",
@@ -103,6 +104,9 @@ window.location.replace(getHomePath(user));
       dir="rtl"
       className="flex min-h-screen items-center justify-center  bg-[linear-gradient(135deg,rgba(56,132,255,0.35)_0%,rgba(56,132,255,0.12)_25%,transparent_45%),linear-gradient(135deg,rgba(217,243,240,0.64),transparent_38%),linear-gradient(315deg,rgba(205,217,232,0.55),transparent_40%)] bg-background px-4 py-10"
     >
+      <div className="hidden dark:block">
+        <StarfieldBackground />
+      </div>
       <div className="w-full max-w-md">
 
         {/* Header */}

@@ -17,7 +17,7 @@ const pageTitles: Record<string, string> = {
   "/chat": "گفتگوی اتاق",
   "/reviews": "نظرات و امتیازها",
   "/requests": "درخواست جابه‌جایی",
-
+  "/ai": "بخش هوشمنده",
   "/admin/dashboard": "داشبورد مدیریت",
   "/admin/buildings": "مدیریت ساختمان‌ها و اتاق‌ها",
   "/admin/students": "مدیریت دانشجویان",
@@ -32,13 +32,13 @@ export default function Header({ onMenuClick }: HeaderProps) {
 
   return (
     <header
-      className="
-      sticky top-0 z-30
-      flex h-20 shrink-0 items-center justify-between
-      border-b border-border 
-      bg-background
-      px-4 sm:px-6 lg:px-8
-    "
+className="
+  sticky top-0 z-30
+  flex h-20 shrink-0 items-center justify-between
+  border-b border-border/50
+  bg-background/10 backdrop-blur-xl
+  px-4 sm:px-6 lg:px-8
+"
     >
       {/* Right Side */}
       <div className="flex min-w-0 items-center gap-3">

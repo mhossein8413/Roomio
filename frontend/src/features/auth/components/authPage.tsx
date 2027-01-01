@@ -1,24 +1,23 @@
-
 "use client";
 
 import LoginForm from "./loginForm";
 import DormitoryIllustration from "./svg";
 import "../styles/auth.css";
 import { Building2 } from "lucide-react";
-
+import StarfieldBackground from "@/src/components/layouts/backgrands/StarfieldBackground";
 
 export default function AuthPage() {
-
   return (
     <main className="auth-page" dir="rtl">
-      <div className="auth-page-accent auth-page-accent-one" />
-      <div className="auth-page-accent auth-page-accent-two" />
 
+      <div className="hidden dark:block">
+        <StarfieldBackground />
+      </div>
       <section className="auth-card">
         <aside className="auth-visual-panel">
           <div className="auth-brand auth-brand-light">
             <span className="auth-brand-mark">
-              <Building2/>
+              <Building2 />
             </span>
 
             <span>
@@ -28,15 +27,13 @@ export default function AuthPage() {
           </div>
 
           <div className="auth-visual-copy">
-            <span className="auth-eyebrow">
-              خانه دوم شما در دانشگاه
-            </span>
+            <span className="auth-eyebrow">خانه دوم شما در دانشگاه</span>
 
             <h2>آرامش بیشتر، مدیریت ساده‌تر</h2>
 
             <p>
-              همه خدمات خوابگاه، از انتخاب اتاق و تخت تا پیگیری
-              درخواست‌ها، در یک فضای یکپارچه.
+              همه خدمات خوابگاه، از انتخاب اتاق و تخت تا پیگیری درخواست‌ها، در
+              یک فضای یکپارچه.
             </p>
           </div>
 
@@ -51,7 +48,7 @@ export default function AuthPage() {
         <div className="auth-form-panel">
           <div className="auth-mobile-brand">
             <span className="auth-brand-mark">
-              <span aria-hidden="true">♟</span>
+              <Building2 />
             </span>
 
             <span>
@@ -61,21 +58,14 @@ export default function AuthPage() {
           </div>
 
           <header className="auth-form-header">
-            <span className="auth-eyebrow">
-              سامانه یکپارچه خوابگاه
-            </span>
+            <span className="auth-eyebrow">سامانه یکپارچه خوابگاه</span>
 
-            <h1>
-              خوش آمدید
-            </h1>
+            <h1>خوش آمدید</h1>
 
-            <p>
-              برای دسترسی به پنل دانشجویی وارد حساب خود شوید.
-            </p>
+            <p>برای دسترسی به پنل دانشجویی وارد حساب خود شوید.</p>
           </header>
 
-            <LoginForm
-            />
+          <LoginForm />
         </div>
       </section>
 

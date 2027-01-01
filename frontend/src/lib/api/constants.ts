@@ -1,5 +1,6 @@
-export const API_BASE_URL =
-  process.env.BACKEND_API_URL || "http://127.0.0.1:8000";
+//Base URL for API requests
+export const API_BASE_URL = process.env.BACKEND_WS_URL || "" ;
+
 export const TOKEN_KEYS = {
   access: "roomio_access",
   refresh: "roomio_refresh",
