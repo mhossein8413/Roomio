@@ -1,0 +1,111 @@
+.rv-front-view {
+  --rv-wall: #f1f0e9;
+  --rv-wall-side: #dce0d5;
+  --rv-wall-base: #e6e8dc;
+  --rv-floor-back: #d2cbb6;
+  --rv-floor-front: #e7deca;
+  --rv-trim: #c6cbbc;
+  --rv-window-frame: #f7f8f0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  direction: ltr;
+  transform-origin: 50% 55%;
+  transition: transform 0.25s ease;
+  padding: 35px 12px 15px;
+}
+.dark .rv-front-view {
+  --rv-wall: #34443d;
+  --rv-wall-side: #25382f;
+  --rv-wall-base: #304037;
+  --rv-floor-back: #4c5141;
+  --rv-floor-front: #69705b;
+  --rv-trim: #52604d;
+  --rv-window-frame: #789288;
+}
+.rv-bed-layer {
+  cursor: pointer;
+  outline: none;
+}
+.rv-bed-outline {
+  transition:
+    stroke 0.18s,
+    fill 0.18s;
+}
+.rv-bed-layer:hover .rv-bed-outline,
+.rv-bed-layer:focus-visible .rv-bed-outline {
+  stroke: var(--primary);
+  stroke-width: 2;
+}
+.rv-bed-layer:focus-visible .rv-bed-outline {
+  stroke-dasharray: 4 3;
+}
+.rv-avatar {
+  filter: drop-shadow(0 2px 3px #243d3426);
+}
+.rv-avatar-preview {
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.rv-avatar:hover .rv-avatar-preview,
+.rv-bed-layer:focus-visible .rv-avatar-preview {
+  opacity: 1;
+}
+.rv-profile-section {
+  text-align: right;
+  padding: 15px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  margin-top: 18px;
+}
+.rv-profile-section h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 11px;
+  margin: 0 0 10px;
+}
+.rv-profile-section h3 svg {
+  color: var(--primary);
+}
+.rv-profile-section p {
+  color: var(--text-2);
+  font-size: 10px;
+  line-height: 2;
+  margin: 0 0 18px;
+}
+.rv-profile-section dl {
+  margin: 0 0 18px;
+}
+.rv-profile-section dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 9px;
+}
+.rv-profile-section dt {
+  color: var(--muted);
+}
+.rv-profile-section dd {
+  color: var(--text-2);
+  margin: 0;
+}
+.rv-profile-section .student-traits {
+  justify-content: flex-start;
+  margin: 0;
+}
+@media (max-width: 580px) {
+  .rv-front-view {
+    padding: 35px 0 20px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rv-front-view,
+  .rv-bed-outline,
+  .rv-avatar-preview {
+    transition: none;
+  }
+}

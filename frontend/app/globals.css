@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+
+
+:root {
+  --background: #f6f7f9;
+  --surface: #ffffff;
+  --surface-secondary: #eef1f5;
+  --border: #dfe4ea;
+  --text-primary: #0b1725;
+  --text-secondary: #435061;
+  --muted: #8a98a8;
+  --primary: #1e3a5f; 
+  --primary-soft: #e3ebf4;
+  --success: #2f9e7a;
+  --warning: #d59b3a;
+  --focus: #2f6f9e;
+}
+
+.dark {
+  --background: #0a1420;
+  --surface: #111f30;
+  --surface-secondary: #182a3e;
+  --border: #22374f;
+  --text-primary: #e7edf4;
+  --text-secondary: #a9b7c7;
+  --muted: #6f8094;
+  --primary: #5b8fc7;
+  --primary-soft: #1b2f47;
+  --success: #4dbd95;
+  --warning: #e8b45a;
+  --focus: #7aaed8;
+}
+
+@theme inline {
+  --font-sans: var(--font-my-custom), sans-serif;
+  --color-background: var(--background);
+  --color-card: var(--surface);
+  --color-card-secondary: var(--surface-secondary);
+  --color-primary: var(--primary);
+  --color-foreground: var(--text-primary);
+  --color-muted-foreground: var(--text-secondary);
+  --color-border: var(--border);
+}
+@keyframes drawer-in {
+  from {
+    transform: translateX(-24px);
+    opacity: 0;
+  }
+}
+@keyframes popup {
+  from {
+    transform: scale(0.96);
+    opacity: 0;
+  }
+}
